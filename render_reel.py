@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import math
@@ -9,35 +10,25 @@ import struct
 import subprocess
 import wave
 import edge_tts
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 W, H = 1080, 1920
 FPS = 24
 SR = 24000
+DESK_Y = 1272
+AV_X, AV_Y = 140, 680
+AV_W, AV_H = 800, 620
+SS = 1.5  # 1.5x supersampling for crisp vector-smooth avatar edges
+
 FONT_BOLD = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 FONT_REG = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
 
-# (rate, pitch, volume) per emotion
-EMOTION_PROSODY = {
-    "excited": ("+13%", "+5Hz", "+10%"),
-    "conversational": ("+4%", "+1Hz", "+0%"),
-    "sigh": ("-10%", "-6Hz", "-5%"),
-    "whisper": ("-8%", "-4Hz", "-12%"),
-    "urgent": ("+11%", "+2Hz", "+8%"),
-    "curious": ("+0%", "+5Hz", "+2%"),
-    "punchy": ("+15%", "+3Hz", "+8%"),
-    "upbeat": ("+12%", "+6Hz", "+10%"),
-    "warm_whisper": ("-9%", "-5Hz", "-8%"),
-}
 
-FALLBACK_CARD_CYCLE = [
-    "counter", "chat_fail", "red_pills", "secret_punch",
-    "vs_split", "checklist", "cta_gift", "cta_gift",
-]
-FALLBACK_POSE_CYCLE = [
-    "thumb_point", "hand_chest", "hands_hips", "focused_smile",
-    "open_palm", "high_point", "wave", "arms_up",
-]
+def compute_default_day():
+    ist = timezone(timedelta(hours=5, minutes=30))
+    now = datetime.now(ist)
+    start = datetime(2026, 12, 15, tzinfo=ist)
+    return max(1, (now.date() - start.date()).days + 1)
 
 
 def load_font(path, size):
@@ -57,34 +48,53 @@ except Exception:
     HAS_RUPEE = False
 
 
-def strip_cues(text):
+def clean_price_num(raw_price):
+    s = re.sub(r"(?i)(rs\.?|inr|\u20b9|,|\s)", "", str(raw_price or "")).strip()
+    return s
+
+
+def format_price(price_num):
+    return f"\u20b9{price_num}" if HAS_RUPEE else f"Rs.{price_num}"
+
+
+def clean_keyword(raw_kw):
+    return re.sub(r"[^A-Za-z0-9_]", "", str(raw_kw or "").strip()).upper()
+
+
+def clean_tts(text):
     if not text:
         return ""
-    return re.sub(r"\[[^\]]*\]", "", str(text)).strip()
-
-
-def clean_display_text(text):
-    s = strip_cues(text)
-    if not HAS_RUPEE:
-        s = s.replace("\u20b9", "Rs.")
-    # Remove unsupported emojis/non-BMP glyphs so DejaVu never prints empty boxes
-    out = []
-    for ch in s:
-        cp = ord(ch)
-        if cp <= 0x20FF or cp in (0x20B9,):
-            out.append(ch)
-    s = "".join(out)
+    s = re.sub(r"\[[^\]]*\]", "", str(text))
     s = re.sub(r"\s+", " ", s).strip()
     return s
 
 
+def clean_en(text):
+    if not text:
+        return ""
+    s = re.sub(r"\[[^\]]*\]", "", str(text))
+    if not HAS_RUPEE:
+        s = s.replace("\u20b9", "Rs.")
+    out = []
+    for ch in s:
+        cp = ord(ch)
+        if (0x20 <= cp <= 0x7E) or cp in (0x20B9, 0x2013, 0x2014, 0x2018, 0x2019, 0x201C, 0x201D, 0x2026):
+            out.append(ch)
+    return re.sub(r"\s+", " ", "".join(out)).strip()
+
+
+def clean_goal_label(goal_raw):
+    g = clean_en(goal_raw)
+    g = re.sub(r"(?i)^day\s*\d+\s*[-–:|/]*\s*", "", g).strip()
+    return g or ("₹1.5L challenge" if HAS_RUPEE else "Rs.1.5L challenge")
+
+
 def wrap_px(draw, text, font, max_w, max_lines=3):
-    text = clean_display_text(text)
+    text = clean_en(text)
     if not text:
         return []
     words = text.split(" ")
-    lines = []
-    cur = ""
+    lines, cur = [], ""
     for w in words:
         cand = w if not cur else f"{cur} {w}"
         if draw.textlength(cand, font=font) <= max_w:
@@ -93,15 +103,24 @@ def wrap_px(draw, text, font, max_w, max_lines=3):
             if cur:
                 lines.append(cur)
                 if len(lines) >= max_lines:
-                    break
+                    return lines
             cur = w
     if cur and len(lines) < max_lines:
         lines.append(cur)
     return lines
 
 
-def draw_vector_icon(d, kind, cx, cy, size, color="#FFFFFF", bg=None):
-    r = size / 2.0
+def lerp(a, b, u):
+    return a + (b - a) * u
+
+
+def ease_out_cubic(u):
+    u = max(0.0, min(1.0, u))
+    return 1.0 - (1.0 - u) ** 3
+
+
+def draw_vector_icon(d, kind, cx, cy, size, color="#FFFFFF", bg=None, scale=1.0):
+    r = (size * scale) / 2.0
     if bg:
         d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=bg)
     if kind == "check":
@@ -110,36 +129,36 @@ def draw_vector_icon(d, kind, cx, cy, size, color="#FFFFFF", bg=None):
             (cx - r * 0.10, cy + r * 0.36),
             (cx + r * 0.46, cy - r * 0.30),
         ]
-        d.line(pts, fill=color, width=max(4, int(size * 0.14)), joint="curve")
+        d.line(pts, fill=color, width=max(4, int(size * scale * 0.15)), joint="curve")
     elif kind == "cross":
-        o = r * 0.36
-        lw = max(4, int(size * 0.14))
+        o = r * 0.35
+        lw = max(4, int(size * scale * 0.15))
         d.line([(cx - o, cy - o), (cx + o, cy + o)], fill=color, width=lw)
         d.line([(cx + o, cy - o), (cx - o, cy + o)], fill=color, width=lw)
     elif kind == "sparkle":
         pts = [
-            (cx, cy - r * 0.9), (cx + r * 0.24, cy - r * 0.24),
-            (cx + r * 0.9, cy), (cx + r * 0.24, cy + r * 0.24),
-            (cx, cy + r * 0.9), (cx - r * 0.24, cy + r * 0.24),
-            (cx - r * 0.9, cy), (cx - r * 0.24, cy - r * 0.24),
+            (cx, cy - r * 0.92), (cx + r * 0.23, cy - r * 0.23),
+            (cx + r * 0.92, cy), (cx + r * 0.23, cy + r * 0.23),
+            (cx, cy + r * 0.92), (cx - r * 0.23, cy + r * 0.23),
+            (cx - r * 0.92, cy), (cx - r * 0.23, cy - r * 0.23),
         ]
         d.polygon(pts, fill=color)
     elif kind == "flame":
         outer = [
-            (cx, cy - r * 0.92),
-            (cx + r * 0.58, cy - r * 0.12),
-            (cx + r * 0.62, cy + r * 0.45),
-            (cx, cy + r * 0.92),
-            (cx - r * 0.62, cy + r * 0.45),
-            (cx - r * 0.55, cy - r * 0.10),
+            (cx, cy - r * 0.94), (cx + r * 0.56, cy - r * 0.12),
+            (cx + r * 0.64, cy + r * 0.44), (cx, cy + r * 0.92),
+            (cx - r * 0.64, cy + r * 0.44), (cx - r * 0.54, cy - r * 0.12),
+        ]
+        mid = [
+            (cx, cy - r * 0.48), (cx + r * 0.38, cy + r * 0.20),
+            (cx, cy + r * 0.72), (cx - r * 0.38, cy + r * 0.20),
         ]
         inner = [
-            (cx, cy - r * 0.25),
-            (cx + r * 0.28, cy + r * 0.28),
-            (cx, cy + r * 0.66),
-            (cx - r * 0.28, cy + r * 0.28),
+            (cx, cy - r * 0.10), (cx + r * 0.20, cy + r * 0.32),
+            (cx, cy + r * 0.60), (cx - r * 0.20, cy + r * 0.32),
         ]
-        d.polygon(outer, fill=color)
+        d.polygon(outer, fill="#DC2626")
+        d.polygon(mid, fill="#F97316")
         d.polygon(inner, fill="#FEF08A")
     elif kind == "warning":
         pts = [(cx, cy - r * 0.8), (cx + r * 0.8, cy + r * 0.7), (cx - r * 0.8, cy + r * 0.7)]
@@ -154,14 +173,13 @@ def draw_vector_icon(d, kind, cx, cy, size, color="#FFFFFF", bg=None):
         d.ellipse([cx - s * 0.62, cy - s * 1.12, cx, cy - s * 0.62], outline="#FACC15", width=5)
         d.ellipse([cx, cy - s * 1.12, cx + s * 0.62, cy - s * 0.62], outline="#FACC15", width=5)
     elif kind == "shield_logo":
-        s = size * 0.5
+        s = size * scale * 0.5
         shield = [
             (cx, cy - s), (cx + s * 0.82, cy - s * 0.62),
             (cx + s * 0.70, cy + s * 0.25), (cx, cy + s),
             (cx - s * 0.70, cy + s * 0.25), (cx - s * 0.82, cy - s * 0.62),
         ]
         d.polygon(shield, fill="#1C1917", outline="#F5B841")
-        # Open book inside shield
         d.polygon([
             (cx - s * 0.42, cy - s * 0.08), (cx - s * 0.04, cy + s * 0.04),
             (cx - s * 0.04, cy + s * 0.42), (cx - s * 0.42, cy + s * 0.30),
@@ -170,68 +188,18 @@ def draw_vector_icon(d, kind, cx, cy, size, color="#FFFFFF", bg=None):
             (cx + s * 0.42, cy - s * 0.08), (cx + s * 0.04, cy + s * 0.04),
             (cx + s * 0.04, cy + s * 0.42), (cx + s * 0.42, cy + s * 0.30),
         ], fill="#FAF6EE")
-        draw_vector_icon(d, "sparkle", cx, cy - s * 0.35, s * 0.42, color="#E63946")
+        draw_vector_icon(d, "sparkle", cx, cy - s * 0.35, s * 0.44, color="#E63946")
 
 
-def synth_sfx(kind):
-    rng = random.Random(42)
-    samples = []
+def draw_flame_badge(d, cx, cy, radius=40, pulse=1.0):
+    rr = radius * pulse
+    # Soft outer glow ring
+    d.ellipse([cx - rr - 6, cy - rr - 6, cx + rr + 6, cy + rr + 6], fill=(249, 115, 22, 85))
+    d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill="#FEF3C7", outline="#EA580C", width=5)
+    draw_vector_icon(d, "flame", cx, cy + 2, rr * 1.38)
 
-    def add_tone(freq_fn, dur, vol=0.22):
-        n = int(SR * dur)
-        phase = 0.0
-        for i in range(n):
-            t = i / SR
-            env = math.sin(math.pi * min(1.0, t / dur)) ** 0.7
-            phase += 2 * math.pi * freq_fn(t, dur) / SR
-            samples.append(math.sin(phase) * env * vol)
 
-    if kind == "coin_roll":
-        for idx, base in enumerate([740, 880, 1046, 1318]):
-            offset = int(idx * 0.085 * SR)
-            tone_n = int(0.14 * SR)
-            while len(samples) < offset + tone_n:
-                samples.append(0.0)
-            for i in range(tone_n):
-                t = i / SR
-                env = math.exp(-t * 22.0)
-                samples[offset + i] += math.sin(2 * math.pi * base * t) * env * 0.16
-    elif kind == "bubble_pop":
-        add_tone(lambda t, d: 300 + 540 * (t / d), 0.11, vol=0.22)
-    elif kind == "fail_thud":
-        add_tone(lambda t, d: 155 * (0.35 ** (t / d)), 0.28, vol=0.34)
-    elif kind == "whisper_whoosh":
-        n = int(SR * 0.36)
-        lp = 0.0
-        for i in range(n):
-            t = i / SR
-            env = math.sin(math.pi * t / 0.36) ** 1.3
-            raw = rng.uniform(-1.0, 1.0)
-            lp = lp * 0.86 + raw * 0.14
-            samples.append(lp * env * 0.20)
-    elif kind == "sigh_breath":
-        n = int(SR * 0.38)
-        lp = 0.0
-        for i in range(n):
-            t = i / SR
-            env = math.sin(math.pi * (t / 0.38)) * math.exp(-t * 2.2)
-            raw = rng.uniform(-1.0, 1.0)
-            lp = lp * 0.78 + raw * 0.22
-            samples.append(lp * env * 0.18)
-    elif kind == "pill_pop":
-        add_tone(lambda t, d: 480 + 460 * (t / d), 0.08, vol=0.18)
-    elif kind == "chime":
-        for idx, base in enumerate([523.25, 659.25, 783.99, 1046.5]):
-            offset = int(idx * 0.07 * SR)
-            tone_n = int(0.32 * SR)
-            while len(samples) < offset + tone_n:
-                samples.append(0.0)
-            for i in range(tone_n):
-                t = i / SR
-                env = math.exp(-t * 8.5)
-                samples[offset + i] += math.sin(2 * math.pi * base * t) * env * 0.14
-    return samples
-
+# ---------------- AUDIO: ONE CONTINUOUS STREAM + DEEP AMBIENT BED ----------------
 
 def read_wav_samples(wav_path):
     with wave.open(wav_path, "rb") as wf:
@@ -250,99 +218,273 @@ def write_wav_samples(wav_path, samples):
         wf.writeframes(struct.pack(f"<{len(clamped)}h", *clamped))
 
 
-async def synth_beat_tts(text, voice, emotion, idx):
-    clean = strip_cues(text)
-    if not clean:
-        return [0] * int(SR * 0.5), []
-
-    rate, pitch, volume = EMOTION_PROSODY.get(emotion, EMOTION_PROSODY["conversational"])
-    mp3_path = f"temp_b_{idx}.mp3"
-    wav_path = f"temp_b_{idx}.wav"
+async def synth_continuous_tts(full_text, voice, out_mp3):
     sig = inspect.signature(edge_tts.Communicate.__init__)
-
-    word_timings = []
-    ok = False
     for attempt in range(3):
         try:
-            r, p, v = (rate, pitch, volume) if attempt < 2 else ("+4%", "+0Hz", "+0%")
-            kwargs = {"rate": r, "pitch": p, "volume": v}
-            if "boundary" in sig.parameters:
-                kwargs["boundary"] = "WordBoundary"
-            comm = edge_tts.Communicate(clean, voice, **kwargs)
-            word_timings = []
-            with open(mp3_path, "wb") as f:
+            kwargs = {"rate": "+5%", "pitch": "+0Hz", "volume": "+0%"}
+            if attempt < 2 and "boundary" in sig.parameters:
+                kwargs["boundary"] = "SentenceBoundary"
+            comm = edge_tts.Communicate(full_text, voice, **kwargs)
+            boundaries = []
+            with open(out_mp3, "wb") as f:
                 async for chunk in comm.stream():
                     ctype = chunk.get("type")
                     if ctype == "audio":
                         f.write(chunk["data"])
-                    elif ctype == "WordBoundary":
-                        wtxt = chunk.get("text", "").strip()
-                        if wtxt:
-                            start_s = chunk.get("offset", 0) / 1e7
-                            dur_s = max(0.05, chunk.get("duration", 0) / 1e7)
-                            word_timings.append((start_s, start_s + dur_s, wtxt))
-            if os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 100:
-                ok = True
-                break
+                    elif ctype in ("SentenceBoundary", "WordBoundary"):
+                        off = chunk.get("offset", 0) / 1e7
+                        dur = max(0.05, chunk.get("duration", 0) / 1e7)
+                        boundaries.append((ctype, off, off + dur, chunk.get("text", "")))
+            if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
+                return boundaries
         except Exception:
-            await asyncio.sleep(1.2)
+            await asyncio.sleep(1.5)
+    raise RuntimeError("edge-tts failed to synthesize continuous voiceover after 3 attempts.")
 
-    if not ok:
-        return [0] * int(SR * 1.2), []
 
-    af = "volume=1.0"
-    if emotion in ("whisper", "warm_whisper"):
-        af = "highpass=f=220,lowpass=f=5000,acompressor=threshold=-20dB:ratio=3,volume=0.88"
-    elif emotion == "excited":
-        af = "acompressor=threshold=-18dB:ratio=2,volume=1.06"
+def align_beats_to_audio(tts_texts, boundaries, voice_samples):
+    n = len(tts_texts)
+    speech_dur = len(voice_samples) / float(SR)
+    if n <= 1:
+        return [(0.0, speech_dur)]
 
+    lengths = [max(8, len(t)) for t in tts_texts]
+    total_len = float(sum(lengths))
+    targets = []
+    cum = 0.0
+    for i in range(n - 1):
+        cum += lengths[i]
+        targets.append(speech_dur * (cum / total_len))
+
+    # Prefer acoustic SentenceBoundary timestamps from the continuous stream
+    sent_starts = sorted({round(b[1], 3) for b in boundaries if b[0] == "SentenceBoundary" and b[1] > 0.35})
+
+    # Precompute 40ms RMS energy curve for silence-valley snapping fallback
+    win = int(SR * 0.04)
+    rms_curve = []
+    for pos in range(0, len(voice_samples), win):
+        ch = voice_samples[pos:pos + win]
+        rms = math.sqrt(sum(s * s for s in ch) / max(1, len(ch)))
+        rms_curve.append((pos / float(SR), rms))
+
+    splits = []
+    prev = 0.0
+    for idx, tgt in enumerate(targets):
+        min_t = prev + 0.9
+        max_t = speech_dur - (n - 1 - idx) * 0.85
+        chosen = None
+
+        if sent_starts:
+            cands = [st for st in sent_starts if min_t <= st <= max_t and abs(st - tgt) <= 2.8]
+            if cands:
+                chosen = min(cands, key=lambda s: abs(s - tgt))
+
+        if chosen is None and rms_curve:
+            lo = max(min_t, tgt - 1.7)
+            hi = min(max_t, tgt + 1.7)
+            valley_cands = [x for x in rms_curve if lo <= x[0] <= hi]
+            if valley_cands:
+                chosen = min(valley_cands, key=lambda x: x[1])[0]
+
+        if chosen is None:
+            chosen = max(min_t, min(max_t, tgt))
+
+        splits.append(chosen)
+        prev = chosen
+
+    windows = []
+    cur = 0.0
+    for sp in splits:
+        windows.append((cur, sp))
+        cur = sp
+    windows.append((cur, speech_dur))
+    return windows
+
+
+def build_ambient_loop():
+    """Synthesize a rich, warm 8-second lo-fi chord + sub-bass bed (zero static, zero clicks)."""
+    loop_sec = 8.0
+    loop_n = int(SR * loop_sec)
+    chords = [
+        (87.31, 174.61, 220.00, 261.63, 329.63),  # Fmaj7
+        (98.00, 196.00, 246.94, 293.66, 329.63),  # G6
+        (82.41, 164.81, 196.00, 246.94, 293.66),  # Em7
+        (110.00, 220.00, 261.63, 329.63, 392.00), # Am7
+    ]
+    buf = [0.0] * loop_n
+    chord_n = loop_n // 4
+
+    for c_idx, freqs in enumerate(chords):
+        start = c_idx * chord_n
+        sub_f = freqs[0]
+        pad_fs = freqs[1:]
+        for i in range(chord_n):
+            u = i / float(chord_n)
+            t = i / float(SR)
+            # Smooth click-free edge envelope
+            fade_edge = min(1.0, u / 0.08) * min(1.0, (1.0 - u) / 0.08)
+            pad_env = (math.sin(math.pi * u) ** 0.4) * fade_edge
+
+            # Deep warm sub-bass gives real headphone/phone-speaker depth
+            sub = math.sin(2.0 * math.pi * sub_f * t) * 0.30 * fade_edge
+
+            # Soft electric-piano style warm chord pad
+            pad = 0.0
+            for pf in pad_fs:
+                pad += math.sin(2.0 * math.pi * pf * t) * 0.085
+            pad *= pad_env * (0.9 + 0.1 * math.sin(2.0 * math.pi * 0.75 * t))
+
+            # Gentle rhythmic pulse pluck every 0.5s for momentum
+            t_local = t % 0.5
+            pluck_f = pad_fs[int(t / 0.5) % len(pad_fs)]
+            pluck = math.sin(2.0 * math.pi * pluck_f * t) * math.exp(-t_local * 7.5) * 0.08
+
+            buf[start + i] = sub + pad + pluck
+    return buf
+
+
+def synth_sfx(kind):
+    samples = []
+
+    def add_tone(freq_fn, dur, vol=0.14):
+        n = int(SR * dur)
+        phase = 0.0
+        for i in range(n):
+            t = i / float(SR)
+            env = math.sin(math.pi * min(1.0, t / dur)) ** 0.8
+            phase += 2.0 * math.pi * freq_fn(t, dur) / SR
+            samples.append(math.sin(phase) * env * vol)
+
+    if kind == "coin_roll":
+        for idx, base in enumerate([740, 880, 1046, 1318]):
+            off = int(idx * 0.07 * SR)
+            tn = int(0.14 * SR)
+            while len(samples) < off + tn:
+                samples.append(0.0)
+            for i in range(tn):
+                t = i / float(SR)
+                samples[off + i] += math.sin(2 * math.pi * base * t) * math.exp(-t * 24.0) * 0.11
+    elif kind == "bubble_pop":
+        add_tone(lambda t, d: 340 + 420 * (t / d), 0.09, vol=0.13)
+    elif kind == "fail_thud":
+        add_tone(lambda t, d: 135 * (0.40 ** (t / d)), 0.22, vol=0.20)
+    elif kind == "whisper_whoosh":
+        add_tone(lambda t, d: 240 - 95 * (t / d), 0.30, vol=0.08)
+    elif kind == "pill_pop":
+        add_tone(lambda t, d: 520 + 380 * (t / d), 0.07, vol=0.11)
+    elif kind == "chime":
+        for idx, base in enumerate([523.25, 659.25, 783.99, 1046.5]):
+            off = int(idx * 0.06 * SR)
+            tn = int(0.28 * SR)
+            while len(samples) < off + tn:
+                samples.append(0.0)
+            for i in range(tn):
+                t = i / float(SR)
+                samples[off + i] += math.sin(2 * math.pi * base * t) * math.exp(-t * 9.0) * 0.10
+    return samples
+
+
+def build_caption_timings(en_text, start_s, dur_s):
+    words = [w for w in clean_en(en_text).split(" ") if w]
+    if not words or dur_s <= 0.1:
+        return []
+    weights = []
+    for w in words:
+        wt = max(2.2, len(w) * 0.9)
+        if w.endswith((".", "?", "!")):
+            wt += 2.6
+        elif w.endswith((",", ";", ":")):
+            wt += 1.4
+        weights.append(wt)
+    total_w = float(sum(weights))
+    out, cur = [], start_s
+    for w, wt in zip(words, weights):
+        d_s = dur_s * (wt / total_w)
+        out.append((cur, cur + d_s, w))
+        cur += d_s
+    return out
+
+
+def chunk_timings_smart(w_timings):
+    if not w_timings:
+        return []
+    chunks, cur = [], []
+    for item in w_timings:
+        cur.append(item)
+        word = item[2]
+        if word.endswith((".", "?", "!")) and len(cur) >= 2:
+            chunks.append(cur)
+            cur = []
+        elif (word.endswith((",", ";", "—")) and len(cur) >= 3) or len(cur) >= 6:
+            chunks.append(cur)
+            cur = []
+    if cur:
+        if chunks and len(cur) <= 2 and len(chunks[-1]) + len(cur) <= 8:
+            chunks[-1].extend(cur)
+        else:
+            chunks.append(cur)
+    return chunks
+
+
+async def build_master_audio(beats, voice):
+    # Ensure each beat sentence ends cleanly for seamless continuous speech
+    tts_parts = []
+    for b in beats:
+        part = clean_tts(b.get("ttsText") or "")
+        if not part:
+            part = clean_tts(b.get("captionEn") or b.get("narration") or "")
+        if part and part[-1] not in ".?!":
+            part += "."
+        tts_parts.append(part)
+    full_tts = " ".join(p for p in tts_parts if p)
+
+    mp3_raw = "voice_continuous.mp3"
+    wav_raw = "voice_continuous.wav"
+    boundaries = await synth_continuous_tts(full_tts, voice, mp3_raw)
     subprocess.run(
-        ["ffmpeg", "-y", "-i", mp3_path, "-af", af, "-ar", str(SR), "-ac", "1", wav_path],
+        ["ffmpeg", "-y", "-i", mp3_raw, "-ar", str(SR), "-ac", "1", wav_raw],
         check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )
-    samples = read_wav_samples(wav_path)
-    return samples, word_timings
+    voice_samples = read_wav_samples(wav_raw)
+    beat_windows = align_beats_to_audio(tts_parts, boundaries, voice_samples)
 
+    # Add gentle 0.85s tail so loop/outro breathes cleanly
+    tail_n = int(SR * 0.85)
+    total_n = len(voice_samples) + tail_n
+    total_sec = total_n / float(SR)
 
-def build_fallback_timings(text, speech_dur):
-    words = clean_display_text(text).split(" ")
-    words = [w for w in words if w]
-    if not words or speech_dur <= 0.05:
-        return []
-    weights = [max(2, len(w)) for w in words]
-    total_w = float(sum(weights))
-    timings = []
-    cur = 0.0
-    for w, wt in zip(words, weights):
-        dur = speech_dur * (wt / total_w)
-        timings.append((cur, cur + dur, w))
-        cur += dur
-    return timings
+    # Build sidechain-ducked continuous warm ambient chord bed
+    loop_bed = build_ambient_loop()
+    loop_n = len(loop_bed)
+    mixed = [0.0] * total_n
+    fade_in_n = int(SR * 0.65)
+    fade_out_n = int(SR * 1.15)
+    duck_env = 0.0
+    block = 240  # 10ms envelope update
 
+    for i in range(0, total_n, block):
+        end = min(total_n, i + block)
+        v_chunk = voice_samples[i:end] if i < len(voice_samples) else []
+        rms = math.sqrt(sum(s * s for s in v_chunk) / max(1, len(v_chunk))) / 32767.0 if v_chunk else 0.0
+        duck_env = duck_env * 0.88 + rms * 0.12
+        # Soft bed rises gently during pauses, ducks under speech
+        bed_gain = 0.20 if duck_env < 0.025 else max(0.085, 0.19 - duck_env * 0.72)
 
-async def build_audio_timeline(beats, fallback_script, voice):
-    master = []
+        for k in range(i, end):
+            v = voice_samples[k] if k < len(voice_samples) else 0
+            f_in = min(1.0, k / float(fade_in_n)) if k < fade_in_n else 1.0
+            f_out = min(1.0, (total_n - k) / float(fade_out_n)) if k > total_n - fade_out_n else 1.0
+            b_val = loop_bed[k % loop_n] * bed_gain * f_in * f_out * 32767.0
+            mixed[k] = v + b_val
+
+    # Subtle transition SFX right as each card appears
     timeline = []
-    cursor_s = 0.0
-
-    for i, beat in enumerate(beats):
-        emotion = str(beat.get("emotion", "conversational")).lower().strip()
-        narration = beat.get("narration") or beat.get("subtitle") or ""
-        if not narration.strip() and i == 0:
-            narration = fallback_script
-
-        pre_samples = []
-        if emotion == "sigh":
-            pre_samples = [int(x * 32767) for x in synth_sfx("sigh_breath")]
-
-        speech_samples, w_timings = await synth_beat_tts(narration, voice, emotion, i)
-        speech_dur = len(speech_samples) / SR
-        if not w_timings:
-            w_timings = build_fallback_timings(narration, speech_dur)
-
+    for idx, (beat, (s0, s1)) in enumerate(zip(beats, beat_windows)):
+        is_last = idx == len(beats) - 1
+        end_s = total_sec if is_last else s1
         sfx_kind = str(beat.get("sfx", "")).lower().strip()
         if not sfx_kind:
-            ctype = beat.get("cardType", "")
             sfx_kind = {
                 "counter": "coin_roll",
                 "chat_fail": "bubble_pop",
@@ -351,496 +493,647 @@ async def build_audio_timeline(beats, fallback_script, voice):
                 "vs_split": "pill_pop",
                 "checklist": "pill_pop",
                 "cta_gift": "chime",
-            }.get(ctype, "pill_pop")
-
-        pause_after_s = 0.20 if emotion in ("whisper", "sigh", "warm_whisper") else 0.11
-        pause_samples = [0] * int(SR * pause_after_s)
-
-        start_idx = len(master)
-        beat_audio = pre_samples + speech_samples + pause_samples
-        master.extend(beat_audio)
-
-        # Mix subtle SFX at beat start
+            }.get(beat.get("cardType", ""), "pill_pop")
         sfx_arr = synth_sfx(sfx_kind)
-        for k, sv in enumerate(sfx_arr):
-            pos = start_idx + k
-            if pos < len(master):
-                master[pos] += int(sv * 32767 * 0.72)
+        start_sample = int(s0 * SR)
+        for j, sv in enumerate(sfx_arr):
+            pos = start_sample + j
+            if pos < total_n:
+                mixed[pos] += sv * 32767.0 * 0.45
 
-        pre_offset_s = len(pre_samples) / SR
-        abs_timings = [
-            (cursor_s + pre_offset_s + s0, cursor_s + pre_offset_s + s1, wt)
-            for s0, s1, wt in w_timings
-        ]
-        beat_dur_s = len(beat_audio) / SR
+        en_text = clean_en(beat.get("captionEn") or beat.get("narration") or "")
+        cap_timings = build_caption_timings(en_text, s0, max(0.4, s1 - s0))
         timeline.append({
             "beat": beat,
-            "start_s": cursor_s,
-            "end_s": cursor_s + beat_dur_s,
-            "dur_s": beat_dur_s,
-            "narration": clean_display_text(narration),
-            "word_timings": abs_timings,
+            "start_s": s0,
+            "end_s": end_s,
+            "dur_s": max(0.4, end_s - s0),
+            "chunks": chunk_timings_smart(cap_timings),
         })
-        cursor_s += beat_dur_s
 
-    wav_out = "full_audio.wav"
-    write_wav_samples(wav_out, master)
+    raw_mix_wav = "mix_raw.wav"
+    master_wav = "full_audio.wav"
+    write_wav_samples(raw_mix_wav, mixed)
 
-    # Frame-level amplitude envelope for lip-sync
-    samples_per_frame = max(1, int(SR / FPS))
+    # Studio EQ + warm depth + gentle compression + Instagram Reels -14 LUFS loudness
+    af = (
+        "highpass=f=85,"
+        "equalizer=f=220:t=q:w=1.2:g=2.5,"
+        "equalizer=f=3200:t=q:w=1.4:g=2.2,"
+        "acompressor=threshold=-18dB:ratio=2.8:attack=10:release=140:makeup=2,"
+        "loudnorm=I=-14:TP=-1.5:LRA=9"
+    )
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", raw_mix_wav, "-af", af, "-ar", str(SR), "-ac", "1", master_wav],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+    m_samples = read_wav_samples(master_wav)
+    final_sec = len(m_samples) / float(SR)
+    spf = max(1, int(SR / FPS))
     amps = []
-    for i in range(0, len(master), samples_per_frame):
-        chunk = master[i:i + samples_per_frame]
-        rms = math.sqrt(sum(s * s for s in chunk) / max(1, len(chunk)))
-        amps.append(min(1.0, rms / 4200.0))
+    # Analyze raw voice envelope (not music bed!) so avatar mouth moves ONLY when speaking
+    for i in range(0, total_n, spf):
+        ch = voice_samples[i:i + spf] if i < len(voice_samples) else []
+        rms = math.sqrt(sum(s * s for s in ch) / max(1, len(ch))) if ch else 0.0
+        amps.append(min(1.0, rms / 3800.0))
 
-    return wav_out, cursor_s, amps, timeline
+    return master_wav, final_sec, amps, timeline
 
 
-def draw_room_rgba(t_sec, dim_level, zoom):
-    img = Image.new("RGBA", (W, H), "#EDE2CC")
+# ---------------- SUPERSAMPLED AVATAR + SMOOTH ARTICULATED POSES ----------------
+
+POSE_TARGETS = {
+    "thumb_point": {
+        "le": (222, 515), "lw": (236, 610), "lh": "relaxed",
+        "re": (588, 455), "rw": (608, 338), "rh": "thumb_up",
+        "r_front": False, "hx": 0, "hy": 0, "look_x": 0, "look_y": 0,
+    },
+    "arms_up": {
+        "le": (196, 378), "lw": (166, 248), "lh": "open",
+        "re": (604, 378), "rw": (634, 248), "rh": "open",
+        "r_front": False, "hx": 0, "hy": -8, "look_x": 0, "look_y": -1,
+    },
+    "celebrate": {
+        "le": (192, 366), "lw": (158, 232), "lh": "open",
+        "re": (608, 366), "rw": (642, 232), "rh": "open",
+        "r_front": False, "hx": 0, "hy": -10, "look_x": 0, "look_y": 0,
+    },
+    "hand_chest": {
+        "le": (222, 515), "lw": (236, 610), "lh": "relaxed",
+        "re": (568, 495), "rw": (448, 492), "rh": "open",
+        "r_front": True, "hx": -3, "hy": 2, "look_x": 0, "look_y": 0,
+    },
+    "hands_hips": {
+        "le": (176, 510), "lw": (244, 578), "lh": "fist",
+        "re": (624, 510), "rw": (556, 578), "rh": "fist",
+        "r_front": False, "hx": 0, "hy": 8, "look_x": 0, "look_y": 2,
+    },
+    "open_palm": {
+        "le": (220, 515), "lw": (236, 610), "lh": "relaxed",
+        "re": (604, 488), "rw": (648, 396), "rh": "open",
+        "r_front": False, "hx": 3, "hy": -2, "look_x": 3, "look_y": -2,
+    },
+    "high_point": {
+        "le": (222, 515), "lw": (236, 610), "lh": "relaxed",
+        "re": (592, 366), "rw": (582, 186), "rh": "point_up",
+        "r_front": False, "hx": 4, "hy": -6, "look_x": 3, "look_y": -6,
+    },
+    "wave": {
+        "le": (222, 515), "lw": (236, 610), "lh": "relaxed",
+        "re": (600, 412), "rw": (636, 266), "rh": "open",
+        "r_front": False, "hx": 2, "hy": -4, "look_x": 0, "look_y": 0,
+    },
+}
+
+
+def resolve_pose_name(raw_pose):
+    p = str(raw_pose or "").lower().strip()
+    if p == "point":
+        return "thumb_point"
+    if p == "chest":
+        return "hand_chest"
+    return p if p in POSE_TARGETS else "thumb_point"
+
+
+def interp_pose(prev_name, cur_name, local_t, t_sec, amp):
+    a = POSE_TARGETS[resolve_pose_name(prev_name)]
+    b = POSE_TARGETS[resolve_pose_name(cur_name)]
+    u = ease_out_cubic(local_t / 0.30)
+
+    out = {
+        "le": (lerp(a["le"][0], b["le"][0], u), lerp(a["le"][1], b["le"][1], u)),
+        "lw": (lerp(a["lw"][0], b["lw"][0], u), lerp(a["lw"][1], b["lw"][1], u)),
+        "re": (lerp(a["re"][0], b["re"][0], u), lerp(a["re"][1], b["re"][1], u)),
+        "rw": (lerp(a["rw"][0], b["rw"][0], u), lerp(a["rw"][1], b["rw"][1], u)),
+        "lh": b["lh"] if u >= 0.45 else a["lh"],
+        "rh": b["rh"] if u >= 0.45 else a["rh"],
+        "r_front": b["r_front"] if u >= 0.45 else a["r_front"],
+        "hx": lerp(a["hx"], b["hx"], u),
+        "hy": lerp(a["hy"], b["hy"], u) - amp * 5.0,
+        "look_x": lerp(a["look_x"], b["look_x"], u),
+        "look_y": lerp(a["look_y"], b["look_y"], u),
+        "sparkles": cur_name == "celebrate",
+    }
+
+    # Subtle live hand motion tied to pose & speech amplitude
+    if cur_name == "wave":
+        wx = math.sin(t_sec * 11.5) * 26.0
+        out["rw"] = (out["rw"][0] + wx, out["rw"][1] + math.cos(t_sec * 11.5) * 5.0)
+    elif cur_name in ("high_point", "thumb_point"):
+        out["rw"] = (out["rw"][0], out["rw"][1] - amp * 12.0)
+    elif cur_name in ("arms_up", "celebrate"):
+        lift = math.sin(t_sec * 6.0) * 6.0 + amp * 8.0
+        out["lw"] = (out["lw"][0], out["lw"][1] - lift)
+        out["rw"] = (out["rw"][0], out["rw"][1] - lift)
+    return out
+
+
+def draw_ss_arm(d, pts, width, sleeve_col="#F5B841", shadow_col="#D99B26", ink="#1C1917"):
+    sp = [(p[0] * SS, p[1] * SS) for p in pts]
+    w = int(width * SS)
+    ow = w + int(10 * SS)
+    d.line(sp, fill=ink, width=ow, joint="curve")
+    for px, py in sp:
+        r = ow / 2.0
+        d.ellipse([px - r, py - r, px + r, py + r], fill=ink)
+    d.line(sp, fill=sleeve_col, width=w, joint="curve")
+    for px, py in sp:
+        r = w / 2.0
+        d.ellipse([px - r, py - r, px + r, py + r], fill=sleeve_col)
+    # Soft inner cuff band
+    wx, wy = sp[-1]
+    r2 = w * 0.44
+    d.ellipse([wx - r2, wy - r2, wx + r2, wy + r2], fill=shadow_col)
+
+
+def draw_ss_hand(d, pt, kind="open", skin="#C98755", shade="#B07245", ink="#1C1917", flip=1):
+    cx, cy = pt[0] * SS, pt[1] * SS
+    s = SS
+    if kind == "open":
+        for dx, dy, h in [(-15, -35, 32), (-5, -44, 40), (6, -42, 38), (16, -32, 28)]:
+            d.rounded_rectangle(
+                [cx + (dx - 6) * s, cy + dy * s, cx + (dx + 6) * s, cy + (dy + h) * s],
+                radius=6 * s, fill=skin, outline=ink, width=int(3.2 * s),
+            )
+        d.ellipse([cx + (-26 * flip - 9) * s, cy - 10 * s, cx + (-26 * flip + 13) * s, cy + 12 * s],
+                  fill=skin, outline=ink, width=int(3.2 * s))
+    elif kind == "point_up":
+        # Curled side fingers
+        for dx in [-14, 0, 12]:
+            d.ellipse([cx + (dx - 8) * s, cy - 14 * s, cx + (dx + 8) * s, cy + 6 * s],
+                      fill=shade, outline=ink, width=int(3 * s))
+        # Crisp upright index finger
+        d.rounded_rectangle([cx - 9 * s, cy - 68 * s, cx + 9 * s, cy - 2 * s],
+                            radius=9 * s, fill=skin, outline=ink, width=int(3.5 * s))
+        d.ellipse([cx + (-24 * flip - 8) * s, cy - 12 * s, cx + (-24 * flip + 12) * s, cy + 10 * s],
+                  fill=skin, outline=ink, width=int(3.2 * s))
+    elif kind == "thumb_up":
+        d.rounded_rectangle([cx - 22 * s, cy - 10 * s, cx + 22 * s, cy + 20 * s],
+                            radius=10 * s, fill=skin, outline=ink, width=int(3.5 * s))
+        d.rounded_rectangle([cx - 9 * s, cy - 52 * s, cx + 9 * s, cy - 2 * s],
+                            radius=9 * s, fill=skin, outline=ink, width=int(3.5 * s))
+    elif kind == "fist":
+        d.ellipse([cx - 24 * s, cy - 20 * s, cx + 24 * s, cy + 20 * s],
+                  fill=skin, outline=ink, width=int(3.8 * s))
+        return
+
+    # Clean blended palm base
+    d.ellipse([cx - 22 * s, cy - 18 * s, cx + 22 * s, cy + 20 * s],
+              fill=skin, outline=ink, width=int(3.5 * s))
+    d.ellipse([cx - 17 * s, cy - 14 * s, cx + 17 * s, cy + 15 * s], fill=skin)
+
+
+def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
+    cw, ch = int(AV_W * SS), int(AV_H * SS)
+    img = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
 
-    # Subtle warm ceiling strip
-    d.rectangle([0, 0, W, 38], fill="#241F1B")
-    # Overhead lamp warm light cone
-    d.polygon([(310, 0), (770, 0), (1040, 790), (40, 790)], fill="#F8F1E1")
-    d.polygon([(400, 0), (680, 0), (880, 560), (200, 560)], fill="#FCF7EB")
+    bob = math.sin(t_sec * 2.5) * 3.8
+    oy = bob + params["hy"]
+    ox = params["hx"]
 
-    # Pendant cord & shade
-    d.line([(540, 0), (540, 58)], fill="#1F1A17", width=8)
-    d.pieslice([488, 44, 592, 92], 180, 360, fill="#241F1B")
-    d.ellipse([524, 62, 556, 86], fill="#FEF08A")
+    skin = "#CD8B57"
+    skin_shade = "#AD6D3F"
+    skin_hi = "#DF9F6B"
+    ink = "#1C1917"
+    hoodie = "#F5B841"
+    hoodie_shade = "#D89A24"
+    s = SS
 
-    # Left floating shelf (below card)
-    d.rounded_rectangle([38, 965, 412, 994], radius=8, fill="#8F5E38")
-    d.rectangle([38, 986, 412, 996], fill="#6C4527")
-    books = [
-        ("#C2410C", 62, 855, 92), ("#1D4ED8", 98, 868, 128),
-        ("#15803D", 134, 845, 164), ("#D97706", 170, 862, 200),
-        ("#7E22CE", 206, 852, 234),
-    ]
-    for col, x1, y1, x2 in books:
-        d.rounded_rectangle([x1, y1, x2, 965], radius=4, fill=col)
-        d.rectangle([x1 + 3, y1 + 18, x2 - 3, y1 + 26], fill="#FEF3C7")
+    ls = (280 + ox, 442 + oy)
+    rs = (520 + ox, 442 + oy)
 
-    # Potted plant
-    d.polygon([(275, 910), (355, 910), (342, 965), (288, 965)], fill="#C25934")
-    d.rectangle([268, 902, 362, 916], fill="#B04B28")
-    for lx, ly, rx, ry in [(315, 866, 30, 42), (286, 882, 22, 30), (344, 882, 22, 30)]:
-        d.ellipse([lx - rx, ly - ry, lx + rx, ly + ry], fill="#15803D")
+    # Back arms
+    draw_ss_arm(d, [ls, params["le"], params["lw"]], 44, hoodie, hoodie_shade, ink)
+    if params["lh"] != "relaxed":
+        draw_ss_hand(d, params["lw"], params["lh"], skin, skin_shade, ink, flip=1)
 
-    # Sticky note cleanly below card (never ghosts behind card!)
-    d.rounded_rectangle([54, 738, 250, 830], radius=6, fill="#FEF08A", outline="#EAB308", width=2)
-    d.ellipse([142, 730, 162, 750], fill="#DC2626")
-    f_note = load_font(FONT_BOLD, 21)
-    d.text((70, 756), "SkillVault", fill="#1C1917", font=f_note)
-    d.text((70, 782), "1 AI system", fill="#57534E", font=load_font(FONT_REG, 19))
-    d.text((70, 804), "every day", fill="#57534E", font=load_font(FONT_REG, 19))
+    if not params["r_front"]:
+        draw_ss_arm(d, [rs, params["re"], params["rw"]], 44, hoodie, hoodie_shade, ink)
+        if params["rh"] != "relaxed":
+            draw_ss_hand(d, params["rw"], params["rh"], skin, skin_shade, ink, flip=-1)
 
-    # Right night window (late-night hustle vibe)
-    d.rounded_rectangle([692, 738, 1034, 982], radius=12, fill="#1E293B", outline="#7C5234", width=12)
-    # Twilight sky bands
-    d.rectangle([704, 750, 1022, 860], fill="#132238")
-    d.rectangle([704, 860, 1022, 970], fill="#1D3354")
-    # Crescent moon
-    d.ellipse([900, 774, 962, 836], fill="#FEF08A")
-    d.ellipse([918, 766, 978, 826], fill="#132238")
-    # Twinkling stars
-    stars = [(742, 784), (792, 816), (848, 776), (768, 876), (866, 842), (982, 888), (824, 902)]
-    for idx, (sx, sy) in enumerate(stars):
-        pulse = 0.55 + 0.45 * math.sin(t_sec * 2.8 + idx * 1.4)
-        sr = max(2, int(5 * pulse))
-        col = "#FEF9C3" if pulse > 0.72 else "#CBD5E1"
-        d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill=col)
-    # Window cross muntins
-    d.rectangle([858, 750, 868, 970], fill="#7C5234")
-    d.rectangle([704, 855, 1022, 865], fill="#7C5234")
+    if params["sparkles"]:
+        draw_vector_icon(d, "sparkle", 112 * s, (192 + oy) * s, 40 * s, color="#FACC15")
+        draw_vector_icon(d, "sparkle", 688 * s, (192 + oy) * s, 40 * s, color="#FACC15")
 
-    # Desk mat & thick wooden desk surface
-    d.rectangle([0, 1140, W, 1280], fill="#244436")
-    d.rectangle([0, 1280, W, H], fill="#8E5B3C")
-    d.rectangle([0, 1280, W, 1300], fill="#B68259")
-    d.rectangle([0, 1300, W, 1314], fill="#6C4329")
+    # Torso (sculpted mustard SkillVault hoodie with subtle volume shadow)
+    tx0, ty0, tx1, ty1 = (248 + ox) * s, (388 + oy) * s, (552 + ox) * s, (648 + oy) * s
+    d.rounded_rectangle([tx0, ty0, tx1, ty1], radius=76 * s, fill=hoodie, outline=ink, width=int(5.2 * s))
+    # Subtle side fold shadow
+    d.rounded_rectangle([tx0 + 8 * s, ty0 + 48 * s, tx0 + 54 * s, ty1], radius=34 * s, fill=hoodie_shade)
+    d.rounded_rectangle([tx1 - 54 * s, ty0 + 48 * s, tx1 - 8 * s, ty1], radius=34 * s, fill=hoodie_shade)
+    # Soft inner collar hood
+    d.pieslice([(344 + ox) * s, (358 + oy) * s, (456 + ox) * s, (434 + oy) * s],
+               0, 180, fill=hoodie_shade, outline=ink, width=int(4.2 * s))
+    # Drawstrings
+    d.line([((376 + ox) * s, (426 + oy) * s), ((372 + ox) * s, (496 + oy) * s)], fill="#FAF6EE", width=int(6 * s))
+    d.line([((424 + ox) * s, (426 + oy) * s), ((428 + ox) * s, (496 + oy) * s)], fill="#FAF6EE", width=int(6 * s))
+    d.ellipse([((367 + ox) * s, (492 + oy) * s), ((377 + ox) * s, (504 + oy) * s)], fill="#FAF6EE", outline=ink, width=int(2 * s))
+    d.ellipse([((423 + ox) * s, (492 + oy) * s), ((433 + ox) * s, (504 + oy) * s)], fill="#FAF6EE", outline=ink, width=int(2 * s))
+    # SkillVault chest emblem
+    draw_vector_icon(d, "shield_logo", (476 + ox) * s, (478 + oy) * s, 56 * s)
 
-    # Coral coffee mug + gentle animated steam
-    d.rounded_rectangle([54, 1205, 140, 1302], radius=16, fill="#E11D48")
-    d.arc([124, 1222, 162, 1282], -90, 90, fill="#E11D48", width=10)
-    d.rectangle([58, 1206, 136, 1218], fill="#3B1D14")
-    for idx in range(2):
-        wy = int((t_sec * 28 + idx * 24) % 44)
-        sx = 82 + idx * 26 + int(math.sin(t_sec * 3.0 + idx) * 6)
-        d.line([(sx, 1198 - wy), (sx + 6, 1176 - wy)], fill=(255, 255, 255, 110), width=4)
+    # Foreground arm (for hand_chest pose)
+    if params["r_front"]:
+        draw_ss_arm(d, [rs, params["re"], params["rw"]], 42, hoodie, hoodie_shade, ink)
+        draw_ss_hand(d, params["rw"], params["rh"], skin, skin_shade, ink, flip=-1)
 
-    # Stacked notebooks on left of desk
-    d.polygon([(172, 1280), (336, 1260), (356, 1300), (190, 1320)], fill="#FACC15")
-    d.polygon([(172, 1300), (336, 1280), (356, 1312), (190, 1332)], fill="#DC2626")
+    # Neck + shadow
+    d.rectangle([(366 + ox) * s, (340 + oy) * s, (434 + ox) * s, (404 + oy) * s],
+                fill=skin_shade, outline=ink, width=int(4.2 * s))
+    # Ears
+    d.ellipse([(250 + ox) * s, (226 + oy) * s, (288 + ox) * s, (278 + oy) * s],
+              fill=skin_shade, outline=ink, width=int(4.2 * s))
+    d.ellipse([(512 + ox) * s, (226 + oy) * s, (550 + ox) * s, (278 + oy) * s],
+              fill=skin_shade, outline=ink, width=int(4.2 * s))
 
-    # Room micro-zoom on whisper beats
-    if zoom > 1.001:
-        nw, nh = int(W / zoom), int(H / zoom)
-        left, top = (W - nw) // 2, (H - nh) // 2
-        img = img.crop((left, top, left + nw, top + nh)).resize((W, H), Image.Resampling.LANCZOS)
+    # Head base (sculpted oval jaw)
+    hx0, hy0, hx1, hy1 = (274 + ox) * s, (112 + oy) * s, (526 + ox) * s, (370 + oy) * s
+    d.ellipse([hx0, hy0, hx1, hy1], fill=skin, outline=ink, width=int(5.2 * s))
+    # Soft warm forehead lamp highlight + subtle cheek blush
+    d.ellipse([(338 + ox) * s, (132 + oy) * s, (462 + ox) * s, (186 + oy) * s], fill=skin_hi)
+    d.ellipse([(296 + ox) * s, (270 + oy) * s, (340 + ox) * s, (296 + oy) * s], fill=(224, 112, 92, 95))
+    d.ellipse([(460 + ox) * s, (270 + oy) * s, (504 + ox) * s, (296 + oy) * s], fill=(224, 112, 92, 95))
 
-    if dim_level > 0.01:
-        alpha = int(min(90, 56 * dim_level))
-        shade = Image.new("RGBA", (W, H), (14, 10, 8, alpha))
-        img = Image.alpha_composite(img, shade)
+    # Soft sculpted nose
+    d.arc([(388 + ox) * s, (246 + oy) * s, (414 + ox) * s, (272 + oy) * s],
+          15, 165, fill=skin_shade, width=int(4.5 * s))
 
+    # Back hair volume
+    d.pieslice([(268 + ox) * s, (90 + oy) * s, (532 + ox) * s, (274 + oy) * s], 178, 362, fill=ink)
+    # Layered side-swept top curls + sheen highlight
+    d.ellipse([(286 + ox) * s, (86 + oy) * s, (418 + ox) * s, (166 + oy) * s], fill=ink)
+    d.ellipse([(376 + ox) * s, (82 + oy) * s, (512 + ox) * s, (162 + oy) * s], fill=ink)
+    d.arc([(330 + ox) * s, (104 + oy) * s, (458 + ox) * s, (148 + oy) * s],
+          195, 325, fill="#3D3631", width=int(7 * s))
+    # Sideburns
+    d.polygon([(274 + ox) * s, (192 + oy) * s, (292 + ox) * s, (192 + oy) * s, (286 + ox) * s, (244 + oy) * s], fill=ink)
+    d.polygon([(526 + ox) * s, (192 + oy) * s, (508 + ox) * s, (192 + oy) * s, (514 + ox) * s, (244 + oy) * s], fill=ink)
+
+    # Eyes (with directional gaze looking toward cards during points!)
+    lx = params["look_x"] * s
+    ly = params["look_y"] * s
+    if expr == "grin_squint":
+        d.arc([(322 + ox) * s, (226 + oy) * s, (362 + ox) * s, (256 + oy) * s], 190, 350, fill=ink, width=int(6 * s))
+        d.arc([(438 + ox) * s, (226 + oy) * s, (478 + ox) * s, (256 + oy) * s], 190, 350, fill=ink, width=int(6 * s))
+    elif blink:
+        d.line([((322 + ox) * s, (240 + oy) * s), ((362 + ox) * s, (240 + oy) * s)], fill=ink, width=int(5.2 * s))
+        d.line([((438 + ox) * s, (240 + oy) * s), ((478 + ox) * s, (240 + oy) * s)], fill=ink, width=int(5.2 * s))
+    else:
+        er = (12.5 if expr == "wow_o" else 10.5) * s
+        for ex in (342 + ox, 458 + ox):
+            cx_e = ex * s + lx
+            cy_e = (239 + oy) * s + ly
+            d.ellipse([cx_e - er, cy_e - er, cx_e + er, cy_e + er], fill=ink)
+            d.ellipse([cx_e - er * 0.28, cy_e - er * 0.65, cx_e + er * 0.42, cy_e - er * 0.02], fill="#FFFFFF")
+
+    # Modern thick-framed glasses
+    d.rounded_rectangle([(294 + ox) * s, (206 + oy) * s, (388 + ox) * s, (270 + oy) * s],
+                        radius=16 * s, fill=(255, 255, 255, 34), outline=ink, width=int(7.2 * s))
+    d.rounded_rectangle([(412 + ox) * s, (206 + oy) * s, (506 + ox) * s, (270 + oy) * s],
+                        radius=16 * s, fill=(255, 255, 255, 34), outline=ink, width=int(7.2 * s))
+    d.line([((388 + ox) * s, (236 + oy) * s), ((412 + ox) * s, (236 + oy) * s)], fill=ink, width=int(7.2 * s))
+    d.line([((308 + ox) * s, (218 + oy) * s), ((326 + ox) * s, (236 + oy) * s)], fill=(255, 255, 255, 130), width=int(4.2 * s))
+    d.line([((426 + ox) * s, (218 + oy) * s), ((444 + ox) * s, (236 + oy) * s)], fill=(255, 255, 255, 130), width=int(4.2 * s))
+
+    # Eyebrows
+    if expr == "sad_frown":
+        d.line([((310 + ox) * s, (200 + oy) * s), ((370 + ox) * s, (184 + oy) * s)], fill=ink, width=int(6.5 * s))
+        d.line([((430 + ox) * s, (184 + oy) * s), ((490 + ox) * s, (200 + oy) * s)], fill=ink, width=int(6.5 * s))
+    elif expr == "wow_o":
+        d.arc([(310 + ox) * s, (170 + oy) * s, (372 + ox) * s, (196 + oy) * s], 185, 355, fill=ink, width=int(6.5 * s))
+        d.arc([(428 + ox) * s, (170 + oy) * s, (490 + ox) * s, (196 + oy) * s], 185, 355, fill=ink, width=int(6.5 * s))
+    elif expr == "curious_o":
+        d.arc([(312 + ox) * s, (188 + oy) * s, (370 + ox) * s, (208 + oy) * s], 190, 350, fill=ink, width=int(6.5 * s))
+        d.arc([(428 + ox) * s, (166 + oy) * s, (490 + ox) * s, (192 + oy) * s], 185, 355, fill=ink, width=int(6.5 * s))
+    elif expr == "focused_smile":
+        d.line([((312 + ox) * s, (192 + oy) * s), ((372 + ox) * s, (200 + oy) * s)], fill=ink, width=int(6.5 * s))
+        d.line([((428 + ox) * s, (200 + oy) * s), ((488 + ox) * s, (192 + oy) * s)], fill=ink, width=int(6.5 * s))
+    else:
+        d.arc([(312 + ox) * s, (182 + oy) * s, (372 + ox) * s, (204 + oy) * s], 190, 350, fill=ink, width=int(6.5 * s))
+        d.arc([(428 + ox) * s, (182 + oy) * s, (488 + ox) * s, (204 + oy) * s], 190, 350, fill=ink, width=int(6.5 * s))
+
+    # Lip-synced expressive mouth
+    mcx, mcy = (400 + ox) * s, (304 + oy) * s
+    if expr == "sad_frown" and mouth_open < 0.30:
+        d.arc([mcx - 26 * s, mcy - 8 * s, mcx + 26 * s, mcy + 22 * s], 195, 345, fill=ink, width=int(6 * s))
+    elif expr == "focused_smile" and mouth_open < 0.25:
+        d.arc([mcx - 24 * s, mcy - 18 * s, mcx + 28 * s, mcy + 12 * s], 10, 145, fill=ink, width=int(6 * s))
+    elif mouth_open > 0.50:
+        d.pieslice([mcx - 36 * s, mcy - 22 * s, mcx + 36 * s, mcy + 34 * s], 0, 180, fill="#7F1D1D", outline=ink, width=int(3.2 * s))
+        d.pieslice([mcx - 22 * s, mcy + 4 * s, mcx + 22 * s, mcy + 32 * s], 0, 180, fill="#F43F5E")
+        d.rectangle([mcx - 24 * s, mcy - 18 * s, mcx + 24 * s, mcy - 9 * s], fill="#FFFFFF")
+    elif expr in ("wow_o", "curious_o") or mouth_open > 0.24:
+        mr = (17 if expr == "wow_o" else 13) * s
+        d.ellipse([mcx - mr, mcy - mr * 0.85, mcx + mr, mcy + mr * 0.85], fill="#7F1D1D", outline=ink, width=int(3.2 * s))
+    else:
+        d.arc([mcx - 30 * s, mcy - 22 * s, mcx + 30 * s, mcy + 18 * s], 12, 168, fill=ink, width=int(6 * s))
+
+    return img.resize((AV_W, AV_H), Image.Resampling.BILINEAR)
+
+
+# ---------------- CACHED ROOM + DEPTH BACKGROUND ----------------
+
+def build_static_room():
+    img = Image.new("RGBA", (W, H), "#EBE0C9")
+    d = ImageDraw.Draw(img)
+    # Warm lamp cone across wall
+    d.rectangle([0, 0, W, 24], fill="#2C241E")
+    d.polygon([(270, 0), (810, 0), (1060, 860), (20, 860)], fill="#F7EEDD")
+    d.polygon([(380, 0), (700, 0), (910, 610), (170, 610)], fill="#FCF8EC")
+    d.line([(540, 0), (540, 48)], fill="#1F1A17", width=8)
+    d.pieslice([488, 34, 592, 86], 180, 360, fill="#241F1B")
+    d.ellipse([524, 54, 556, 78], fill="#FEF08A")
+
+    # Left shelf & books
+    d.rounded_rectangle([38, 968, 404, 998], radius=8, fill="#8F5E38", outline="#5A3920", width=3)
+    for col, x1, y1, x2 in [
+        ("#C2410C", 60, 858, 90), ("#1D4ED8", 96, 870, 126),
+        ("#15803D", 132, 846, 162), ("#D97706", 168, 864, 198),
+        ("#7E22CE", 204, 854, 232),
+    ]:
+        d.rounded_rectangle([x1, y1, x2, 968], radius=4, fill=col, outline="#1C1917", width=2)
+        d.rectangle([x1 + 3, y1 + 18, x2 - 3, y1 + 25], fill="#FEF3C7")
+
+    # Plant
+    d.polygon([(268, 912), (348, 912), (336, 968), (280, 968)], fill="#C25934", outline="#1C1917", width=2)
+    d.rectangle([262, 904, 354, 918], fill="#B04B28", outline="#1C1917", width=2)
+    for lx, ly, rx, ry in [(308, 866, 28, 40), (280, 882, 22, 28), (336, 882, 22, 28)]:
+        d.ellipse([lx - rx, ly - ry, lx + rx, ly + ry], fill="#15803D", outline="#14532D", width=2)
+
+    # Sticky note cleanly below card
+    d.rounded_rectangle([54, 742, 250, 830], radius=6, fill="#FEF08A", outline="#CA8A04", width=2)
+    d.ellipse([142, 734, 162, 754], fill="#DC2626")
+    d.text((72, 758), "SkillVault", fill="#1C1917", font=load_font(FONT_BOLD, 21))
+    d.text((72, 784), "1 AI system", fill="#57534E", font=load_font(FONT_REG, 19))
+    d.text((72, 806), "every day", fill="#57534E", font=load_font(FONT_REG, 19))
+
+    # Right night window
+    d.rounded_rectangle([722, 740, 1038, 984], radius=12, fill="#1E293B", outline="#7C5234", width=12)
+    d.rectangle([734, 752, 1026, 862], fill="#0F1D32")
+    d.rectangle([734, 862, 1026, 972], fill="#1B3050")
+    d.ellipse([910, 774, 970, 834], fill="#FEF08A")
+    d.ellipse([928, 766, 986, 824], fill="#0F1D32")
+    d.rectangle([874, 752, 884, 972], fill="#7C5234")
+    d.rectangle([734, 858, 1026, 868], fill="#7C5234")
+
+    # Subtle depth-of-field blur so avatar + cards pop off the room
+    return img.filter(ImageFilter.GaussianBlur(radius=1.6))
+
+
+def build_static_desk():
+    img = Image.new("RGBA", (W, H - 1120), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    oy = 1120
+    # Desk mat & thick wooden surface
+    d.rectangle([0, 1264 - oy, W, DESK_Y - oy + 6], fill="#244436")
+    d.rectangle([0, DESK_Y - oy, W, H - oy], fill="#8E5B3C")
+    d.rectangle([0, DESK_Y - oy, W, DESK_Y - oy + 20], fill="#B68259")
+    d.rectangle([0, DESK_Y - oy + 20, W, DESK_Y - oy + 34], fill="#6C4329")
+    # Coral mug
+    d.rounded_rectangle([54, 1196 - oy, 140, 1296 - oy], radius=16, fill="#E11D48", outline="#1C1917", width=3)
+    d.arc([124, 1214 - oy, 162, 1276 - oy], -90, 90, fill="#E11D48", width=10)
+    d.rectangle([58, 1198 - oy, 136, 1210 - oy], fill="#3B1D14")
+    # Notebooks
+    d.polygon([(176, 1272 - oy), (336, 1252 - oy), (356, 1292 - oy), (194, 1312 - oy)], fill="#FACC15", outline="#1C1917")
+    d.polygon([(176, 1292 - oy), (336, 1272 - oy), (356, 1304 - oy), (194, 1324 - oy)], fill="#DC2626", outline="#1C1917")
+    # Laptop chassis
+    d.rounded_rectangle([730, 1142 - oy, 1044, 1302 - oy], radius=14, fill="#CBD5E1", outline="#475569", width=5)
+    d.rounded_rectangle([746, 1158 - oy, 1028, 1286 - oy], radius=8, fill="#0F172A")
+    d.text((790, 1172 - oy), "SKILLVAULT", fill="#94A3B8", font=load_font(FONT_BOLD, 18))
     return img
 
 
-def draw_avatar_and_laptop(frame_rgba, pose, expr, mouth_open, blink, t_sec, pose_dt, laptop_text):
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(overlay)
+# Precomputed star & dust mote seeds
+STARS = [(762, 786), (812, 816), (866, 778), (784, 882), (880, 846), (988, 886), (842, 908)]
+RNG = random.Random(7)
+MOTES = [(RNG.randint(140, 940), RNG.randint(150, 1050), RNG.uniform(0.0, 6.28), RNG.uniform(14.0, 26.0)) for _ in range(12)]
 
-    # Idle breathing + lively spring pop at beat change
-    bob = math.sin(t_sec * 2.5) * 4.5
-    spring = -math.exp(-pose_dt * 8.5) * math.sin(pose_dt * 20.0) * 18.0 if pose_dt < 0.5 else 0.0
-    oy = int(bob + spring)
 
-    skin = "#C98755"
-    skin_dark = "#A8683C"
+def draw_live_ambient(frame_rgba, t_sec):
+    d = ImageDraw.Draw(frame_rgba)
+    for idx, (sx, sy) in enumerate(STARS):
+        pulse = 0.55 + 0.45 * math.sin(t_sec * 2.8 + idx * 1.4)
+        sr = max(2, int(5 * pulse))
+        d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill="#FEF9C3" if pulse > 0.72 else "#CBD5E1")
+    # Gentle floating warm lamp dust motes
+    for mx, my, ph, spd in MOTES:
+        y = my - ((t_sec * spd + ph * 20) % 240)
+        x = mx + math.sin(t_sec * 0.9 + ph) * 14
+        if 140 < y < 1100:
+            d.ellipse([x - 3, y - 3, x + 3, y + 3], fill=(255, 248, 210, 90))
 
-    # Torso (mustard SkillVault hoodie)
-    d.rounded_rectangle([388, 1068 + oy, 692, 1295 + oy], radius=70, fill="#F5B841")
-    d.pieslice([488, 1044 + oy, 592, 1110 + oy], 0, 180, fill="#D99B26")
-    # Small SkillVault shield mark on chest
-    draw_vector_icon(d, "shield_logo", 620, 1152 + oy, 54)
 
-    # Neck & head
-    d.rectangle([506, 1018 + oy, 574, 1084 + oy], fill=skin_dark)
-    d.ellipse([392, 902 + oy, 426, 950 + oy], fill=skin_dark)
-    d.ellipse([654, 902 + oy, 688, 950 + oy], fill=skin_dark)
-    d.ellipse([412, 792 + oy, 668, 1048 + oy], fill=skin)
-    # Soft cheek warmth
-    d.ellipse([434, 954 + oy, 478, 982 + oy], fill=(217, 110, 90, 95))
-    d.ellipse([602, 954 + oy, 646, 982 + oy], fill=(217, 110, 90, 95))
-
-    # Hair
-    d.pieslice([406, 770 + oy, 674, 952 + oy], 180, 360, fill="#1C1917")
-    d.ellipse([424, 766 + oy, 548, 840 + oy], fill="#1C1917")
-    d.ellipse([512, 760 + oy, 646, 834 + oy], fill="#1C1917")
-    d.arc([508, 750 + oy, 566, 794 + oy], 160, 320, fill="#1C1917", width=9)
-
-    # Glasses
-    d.rounded_rectangle([435, 886 + oy, 527, 948 + oy], radius=16, fill=(255, 255, 255, 28), outline="#1C1917", width=7)
-    d.rounded_rectangle([553, 886 + oy, 645, 948 + oy], radius=16, fill=(255, 255, 255, 28), outline="#1C1917", width=7)
-    d.line([(527, 914 + oy), (553, 914 + oy)], fill="#1C1917", width=7)
-    # Subtle lens highlight glints
-    d.line([(448, 898 + oy), (464, 914 + oy)], fill=(255, 255, 255, 110), width=4)
-    d.line([(566, 898 + oy), (582, 914 + oy)], fill=(255, 255, 255, 110), width=4)
-
-    # Eyes
-    if expr == "grin_squint":
-        d.arc([462, 902 + oy, 502, 932 + oy], 190, 350, fill="#1C1917", width=6)
-        d.arc([578, 902 + oy, 618, 932 + oy], 190, 350, fill="#1C1917", width=6)
-    elif blink:
-        d.line([(462, 918 + oy), (502, 918 + oy)], fill="#1C1917", width=5)
-        d.line([(578, 918 + oy), (618, 918 + oy)], fill="#1C1917", width=5)
+def draw_live_desk_overlays(frame_rgba, t_sec, laptop_top, laptop_bottom, status_ok):
+    d = ImageDraw.Draw(frame_rgba)
+    # Animated coffee steam
+    for idx in range(2):
+        wy = int((t_sec * 26 + idx * 24) % 42)
+        sx = 84 + idx * 24 + int(math.sin(t_sec * 3.0 + idx) * 6)
+        d.line([(sx, 1190 - wy), (sx + 6, 1168 - wy)], fill=(255, 255, 255, 115), width=4)
+    # Live laptop screen status & pulsing LED
+    led_col = "#4ADE80" if status_ok else "#F87171"
+    if (int(t_sec * 2) % 2) == 0:
+        d.ellipse([763, 1175, 781, 1193], fill=led_col)
     else:
-        er = 12 if expr == "wow_o" else 10
-        d.ellipse([482 - er, 917 + oy - er, 482 + er, 917 + oy + er], fill="#1C1917")
-        d.ellipse([598 - er, 917 + oy - er, 598 + er, 917 + oy + er], fill="#1C1917")
-        d.ellipse([485, 910 + oy, 491, 916 + oy], fill="#FFFFFF")
-        d.ellipse([601, 910 + oy, 607, 916 + oy], fill="#FFFFFF")
-
-    # Eyebrows driven by expression
-    if expr == "sad_frown":
-        d.line([(454, 882 + oy), (508, 864 + oy)], fill="#1C1917", width=6)
-        d.line([(572, 864 + oy), (626, 882 + oy)], fill="#1C1917", width=6)
-    elif expr == "wow_o":
-        d.arc([452, 850 + oy, 512, 876 + oy], 185, 355, fill="#1C1917", width=6)
-        d.arc([568, 850 + oy, 628, 876 + oy], 185, 355, fill="#1C1917", width=6)
-    elif expr == "curious_o":
-        d.arc([452, 868 + oy, 510, 888 + oy], 190, 350, fill="#1C1917", width=6)
-        d.arc([568, 848 + oy, 628, 874 + oy], 185, 355, fill="#1C1917", width=6)
-    elif expr == "focused_smile":
-        d.line([(454, 872 + oy), (510, 880 + oy)], fill="#1C1917", width=6)
-        d.line([(570, 880 + oy), (626, 872 + oy)], fill="#1C1917", width=6)
-    else:
-        d.arc([454, 864 + oy, 510, 884 + oy], 190, 350, fill="#1C1917", width=6)
-        d.arc([570, 864 + oy, 626, 884 + oy], 190, 350, fill="#1C1917", width=6)
-
-    # Mouth (amplitude lip-sync + expression shape)
-    if expr == "sad_frown" and mouth_open < 0.35:
-        d.arc([514, 976 + oy, 566, 1006 + oy], 195, 345, fill="#1C1917", width=6)
-    elif expr == "focused_smile" and mouth_open < 0.3:
-        d.arc([518, 964 + oy, 568, 992 + oy], 10, 145, fill="#1C1917", width=6)
-    elif expr in ("wow_o", "curious_o") or (0.28 < mouth_open <= 0.58):
-        mr = 18 if expr == "wow_o" else 14
-        d.ellipse([540 - mr, 984 + oy - int(mr * 0.9), 540 + mr, 984 + oy + int(mr * 0.9)], fill="#7F1D1D")
-    elif mouth_open > 0.58:
-        d.pieslice([504, 962 + oy, 576, 1018 + oy], 0, 180, fill="#7F1D1D")
-        d.pieslice([516, 988 + oy, 564, 1016 + oy], 0, 180, fill="#F43F5E")
-        d.rectangle([514, 966 + oy, 566, 974 + oy], fill="#FFFFFF")
-    else:
-        d.arc([508, 960 + oy, 572, 1000 + oy], 12, 168, fill="#1C1917", width=6)
-
-    # 8 Expressive Arm Poses
-    if pose in ("arms_up", "celebrate"):
-        d.line([(412, 1106 + oy), (312, 922 + oy)], fill="#F5B841", width=44)
-        d.ellipse([278, 882 + oy, 340, 944 + oy], fill=skin)
-        d.line([(668, 1106 + oy), (768, 922 + oy)], fill="#F5B841", width=44)
-        d.ellipse([740, 882 + oy, 802, 944 + oy], fill=skin)
-        if pose == "celebrate":
-            draw_vector_icon(d, "sparkle", 252, 868 + oy, 36, color="#FACC15")
-            draw_vector_icon(d, "sparkle", 830, 868 + oy, 36, color="#FACC15")
-    elif pose == "hands_hips":
-        d.line([(412, 1106 + oy), (316, 1184 + oy), (392, 1244 + oy)], fill="#F5B841", width=38, joint="curve")
-        d.ellipse([368, 1218 + oy, 422, 1268 + oy], fill=skin)
-        d.line([(668, 1106 + oy), (764, 1184 + oy), (688, 1244 + oy)], fill="#F5B841", width=38, joint="curve")
-        d.ellipse([658, 1218 + oy, 712, 1268 + oy], fill=skin)
-    elif pose == "hand_chest":
-        d.line([(412, 1106 + oy), (366, 1260 + oy)], fill="#F5B841", width=40)
-        d.line([(668, 1106 + oy), (568, 1172 + oy)], fill="#F5B841", width=40)
-        d.ellipse([534, 1144 + oy, 594, 1200 + oy], fill=skin)
-    elif pose == "open_palm":
-        d.line([(412, 1106 + oy), (362, 1254 + oy)], fill="#F5B841", width=40)
-        d.line([(668, 1106 + oy), (776, 1084 + oy)], fill="#F5B841", width=40)
-        d.ellipse([756, 1044 + oy, 816, 1106 + oy], fill=skin)
-    elif pose == "high_point":
-        d.line([(412, 1106 + oy), (366, 1258 + oy)], fill="#F5B841", width=40)
-        d.line([(668, 1106 + oy), (748, 868 + oy)], fill="#F5B841", width=40)
-        d.ellipse([724, 834 + oy, 780, 886 + oy], fill=skin)
-        d.line([(752, 844 + oy), (752, 774 + oy)], fill=skin, width=18)
-    elif pose == "wave":
-        wx = int(math.sin(t_sec * 11.0) * 26)
-        d.line([(412, 1106 + oy), (366, 1258 + oy)], fill="#F5B841", width=40)
-        d.line([(668, 1106 + oy), (772 + wx, 956 + oy)], fill="#F5B841", width=40)
-        d.ellipse([748 + wx, 916 + oy, 808 + wx, 980 + oy], fill=skin)
-    else:  # thumb_point
-        d.line([(412, 1106 + oy), (368, 1256 + oy)], fill="#F5B841", width=40)
-        d.line([(668, 1106 + oy), (756, 1002 + oy)], fill="#F5B841", width=40)
-        d.ellipse([732, 974 + oy, 788, 1026 + oy], fill=skin)
-        d.line([(760, 982 + oy), (760, 926 + oy)], fill=skin, width=16)
-
-    # Laptop on right side of desk with live status
-    d.polygon([(748, 1138), (1052, 1138), (1022, 1296), (718, 1296)], fill="#CBD5E1", outline="#64748B", width=4)
-    d.polygon([(764, 1152), (1034, 1152), (1008, 1280), (738, 1280)], fill="#0F172A")
-    status_col = "#4ADE80" if ("ready" in laptop_text.lower() or "live" in laptop_text.lower() or "rs" in laptop_text.lower()) else "#38BDF8"
-    d.ellipse([770, 1170, 786, 1186], fill=status_col)
-    d.text((796, 1166), "SkillVault AI", fill="#94A3B8", font=load_font(FONT_BOLD, 18))
-    l_lines = wrap_px(d, laptop_text, load_font(FONT_BOLD, 24), 230, max_lines=2)
-    for li, ltxt in enumerate(l_lines):
-        d.text((768, 1204 + li * 30), ltxt, fill=status_col, font=load_font(FONT_BOLD, 24))
-
-    return Image.alpha_composite(frame_rgba, overlay)
+        d.ellipse([765, 1177, 779, 1191], fill=led_col)
+    d.text((766, 1206), clean_en(laptop_top)[:14], fill="#FFFFFF", font=load_font(FONT_BOLD, 24))
+    d.text((766, 1238), clean_en(laptop_bottom)[:14], fill=led_col, font=load_font(FONT_BOLD, 24))
 
 
 def draw_hud(frame_rgba, day_num, challenge_goal):
     d = ImageDraw.Draw(frame_rgba)
-    d.rounded_rectangle([38, 62, W - 38, 138], radius=38, fill="#1C1917", outline="#3E352F", width=3)
+    d.rounded_rectangle([38, 60, W - 38, 136], radius=38, fill="#1C1917", outline="#3E352F", width=3)
     f_top = load_font(FONT_BOLD, 28)
-    d.text((70, 84), f"DAY {day_num}/100", fill="#FACC15", font=f_top)
-    bar_x0, bar_x1 = 286, 668
-    d.rounded_rectangle([bar_x0, 92, bar_x1, 110], radius=9, fill="#44403C")
-    fill_w = max(bar_x0 + 24, bar_x0 + int((bar_x1 - bar_x0) * min(1.0, max(0.06, day_num / 100.0))))
-    d.rounded_rectangle([bar_x0, 92, fill_w, 110], radius=9, fill="#F59E0B")
-    goal_txt = clean_display_text(challenge_goal) or "Rs.1.5L challenge"
+    d.text((70, 82), f"DAY {day_num}/100", fill="#FACC15", font=f_top)
+    bar_x0, bar_x1 = 290, 672
+    d.rounded_rectangle([bar_x0, 90, bar_x1, 108], radius=9, fill="#44403C")
+    fill_w = max(bar_x0 + 22, bar_x0 + int((bar_x1 - bar_x0) * min(1.0, max(0.05, day_num / 100.0))))
+    d.rounded_rectangle([bar_x0, 90, fill_w, 108], radius=9, fill="#F59E0B")
+    goal_txt = clean_goal_label(challenge_goal)
     gw = d.textlength(goal_txt, font=f_top)
-    d.text((W - 70 - gw, 84), goal_txt, fill="#FFFFFF", font=f_top)
+    d.text((W - 70 - gw, 82), goal_txt, fill="#FFFFFF", font=f_top)
 
 
-def draw_solid_card(frame_rgba, beat, local_t, beat_dur, day_num):
+def fit_font(draw, text, max_w, sizes):
+    for sz in sizes:
+        f = load_font(FONT_BOLD, sz)
+        if draw.textlength(text, font=f) <= max_w:
+            return f
+    return load_font(FONT_BOLD, sizes[-1])
+
+
+def draw_solid_card(frame_rgba, beat, local_t, beat_dur, t_sec, day_num, keyword, price_str):
     ctype = str(beat.get("cardType", "vs_split")).lower().strip()
-    ease = 1.0 - (1.0 - min(1.0, local_t / 0.24)) ** 3
-    slide_y = int((1.0 - ease) * 32)
+    ease = ease_out_cubic(local_t / 0.24)
+    slide_y = int((1.0 - ease) * 26)
 
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
-    x0, y0, x1, y1 = 54, 166 + slide_y, W - 54, 712 + slide_y
-    # Soft drop shadow
-    d.rounded_rectangle([x0, y0 + 14, x1, y1 + 14], radius=34, fill=(18, 13, 9, 68))
-    # SOLID OPAQUE warm cream card — zero background bleeding
+    x0, y0, x1, y1 = 54, 162 + slide_y, W - 54, 710 + slide_y
+    d.rounded_rectangle([x0, y0 + 14, x1, y1 + 14], radius=34, fill=(18, 13, 9, 72))
     d.rounded_rectangle([x0, y0, x1, y1], radius=34, fill=(251, 247, 238, 255), outline="#E2D8C3", width=4)
 
-    # Category pill badge
-    badge_txt = clean_display_text(beat.get("cardBadge", "SKILLVAULT SYSTEM")).upper()
+    badge_txt = clean_en(beat.get("cardBadge", "SKILLVAULT")).upper()
     f_badge = load_font(FONT_BOLD, 24)
     bw = d.textlength(badge_txt, font=f_badge)
     d.rounded_rectangle([x0 + 36, y0 + 32, x0 + 36 + bw + 40, y0 + 82], radius=24, fill="#1C1917")
-    d.text((x0 + 56, y0 + 43), badge_txt, fill="#FACC15", font=f_badge)
+    d.text((x0 + 56, y0 + 44), badge_txt, fill="#FACC15", font=f_badge)
 
-    stat_raw = clean_display_text(beat.get("bigStat", ""))
-    left_txt = clean_display_text(beat.get("leftPill", ""))
-    right_txt = clean_display_text(beat.get("rightPill", ""))
+    stat_raw = clean_en(beat.get("bigStat", ""))
+    left_txt = clean_en(beat.get("leftPill", ""))
+    right_txt = clean_en(beat.get("rightPill", ""))
 
     if ctype == "counter":
-        # Animated rolling counter on hook!
         m = re.search(r"(\d[\d,]*)", stat_raw)
-        disp_stat = stat_raw or "Rs.199"
+        disp_stat = stat_raw or price_str
         if m:
             raw_num = int(m.group(1).replace(",", ""))
-            p = min(1.0, local_t / 1.05)
-            ep = 1.0 - (1.0 - p) ** 3
+            ep = ease_out_cubic(local_t / 0.85)
             cur_val = max(1, int(raw_num * ep))
             disp_stat = stat_raw[:m.start()] + f"{cur_val:,}" + stat_raw[m.end():]
-        f_stat = load_font(FONT_BOLD, 108)
-        sw = d.textlength(disp_stat, font=f_stat)
-        d.text(((W - sw) / 2, y0 + 132), disp_stat, fill="#DC2626", font=f_stat)
-        draw_vector_icon(d, "sparkle", x0 + 96, y0 + 178, 42, color="#F5B841")
-        draw_vector_icon(d, "sparkle", x1 - 96, y0 + 178, 42, color="#F5B841")
-        f_sub = load_font(FONT_BOLD, 38)
-        sub_lines = wrap_px(d, left_txt or "First sale with AI systems", f_sub, x1 - x0 - 100, max_lines=2)
-        for idx, line in enumerate(sub_lines):
-            lw = d.textlength(line, font=f_sub)
-            d.text(((W - lw) / 2, y0 + 286 + idx * 50), line, fill="#1E293B", font=f_sub)
+        f_stat = fit_font(d, disp_stat, x1 - x0 - 200, (108, 92, 78, 66))
+        d.text((W // 2, y0 + 190), disp_stat, fill="#DC2626", font=f_stat, anchor="mm")
+        sp_scale = 0.9 + 0.16 * math.sin(t_sec * 5.0)
+        draw_vector_icon(d, "sparkle", x0 + 96, y0 + 190, 44, color="#F5B841", scale=sp_scale)
+        draw_vector_icon(d, "sparkle", x1 - 96, y0 + 190, 44, color="#F5B841", scale=sp_scale)
+        f_sub = load_font(FONT_BOLD, 37)
+        for idx, line in enumerate(wrap_px(d, left_txt, f_sub, x1 - x0 - 110, max_lines=2)):
+            d.text((W // 2, y0 + 306 + idx * 48), line, fill="#1E293B", font=f_sub, anchor="mm")
         if right_txt:
-            f_pill = load_font(FONT_BOLD, 30)
+            f_pill = fit_font(d, right_txt, x1 - x0 - 160, (31, 27, 24))
             pw = d.textlength(right_txt, font=f_pill)
-            px0 = (W - pw) / 2 - 30
-            d.rounded_rectangle([px0, y0 + 414, px0 + pw + 60, y0 + 480], radius=30, fill="#15803D")
-            d.text((px0 + 30, y0 + 430), right_txt, fill="#FFFFFF", font=f_pill)
+            px0 = (W - pw) / 2 - 34
+            d.rounded_rectangle([px0, y0 + 412, px0 + pw + 68, y0 + 480], radius=34, fill="#15803D")
+            d.text((W // 2, y0 + 446), right_txt, fill="#FFFFFF", font=f_pill, anchor="mm")
 
     elif ctype == "chat_fail":
-        # User prompt bubble (purple)
-        f_bub = load_font(FONT_BOLD, 34)
-        u_lines = wrap_px(d, left_txt or "write an ebook for me", f_bub, 610, max_lines=2)
-        uh = 54 + len(u_lines) * 44
-        d.rounded_rectangle([x0 + 40, y0 + 126, x0 + 700, y0 + 126 + uh], radius=26, fill="#6D28D9")
+        f_bub = load_font(FONT_BOLD, 33)
+        u_lines = wrap_px(d, left_txt, f_bub, 610, max_lines=2)
+        uh = 56 + max(1, len(u_lines)) * 42
+        d.rounded_rectangle([x0 + 40, y0 + 124, x0 + 700, y0 + 124 + uh], radius=26, fill="#6D28D9")
         d.text((x0 + 68, y0 + 140), "YOU:", fill="#DDD6FE", font=load_font(FONT_BOLD, 20))
         for li, ltxt in enumerate(u_lines):
             d.text((x0 + 68, y0 + 168 + li * 42), ltxt, fill="#FFFFFF", font=f_bub)
-
-        # Generic AI reply bubble pops in at 0.45s
-        if local_t >= 0.42:
-            r_lines = wrap_px(d, right_txt or "Chapter 1: Intro (40 pages)...", f_bub, 630, max_lines=3)
-            rh = 58 + len(r_lines) * 44
-            ry = y0 + 158 + uh
+        if local_t >= 0.30:
+            r_lines = wrap_px(d, right_txt, f_bub, 630, max_lines=3)
+            rh = 58 + max(1, len(r_lines)) * 42
+            ry = y0 + 154 + uh
             d.rounded_rectangle([x1 - 710, ry, x1 - 40, ry + rh], radius=26, fill="#E5E7EB", outline="#CBD5E1", width=3)
-            d.text((x1 - 680, ry + 14), "AI REPLY:", fill="#64748B", font=load_font(FONT_BOLD, 20))
+            d.text((x1 - 680, ry + 14), "RESULT:", fill="#64748B", font=load_font(FONT_BOLD, 20))
             for li, ltxt in enumerate(r_lines):
                 d.text((x1 - 680, ry + 42 + li * 42), ltxt, fill="#1E293B", font=f_bub)
 
     elif ctype == "red_pills":
         if stat_raw:
-            f_stat = load_font(FONT_BOLD, 70)
-            sw = d.textlength(stat_raw, font=f_stat)
-            d.text(((W - sw) / 2, y0 + 120), stat_raw, fill="#1C1917", font=f_stat)
-        f_pill = load_font(FONT_BOLD, 38)
-        p1_txt = left_txt or "BORING OUTPUT"
-        p2_txt = right_txt or "SALES: 0"
+            f_stat = fit_font(d, stat_raw, x1 - x0 - 120, (68, 56, 48))
+            d.text((W // 2, y0 + 156), stat_raw, fill="#1C1917", font=f_stat, anchor="mm")
+        f_pill = fit_font(d, left_txt or " ", x1 - x0 - 250, (36, 32, 28))
         d.rounded_rectangle([x0 + 54, y0 + 236, x1 - 54, y0 + 344], radius=26, fill="#BE123C")
         draw_vector_icon(d, "cross", x0 + 114, y0 + 290, 48, color="#FFFFFF", bg="#9F1239")
-        d.text((x0 + 162, y0 + 266), p1_txt[:24], fill="#FFFFFF", font=f_pill)
-        if local_t >= 0.35:
+        d.text((x0 + 162, y0 + 290), left_txt[:28], fill="#FFFFFF", font=f_pill, anchor="lm")
+        if local_t >= 0.28:
+            f_p2 = fit_font(d, right_txt or " ", x1 - x0 - 250, (36, 32, 28))
             d.rounded_rectangle([x0 + 54, y0 + 372, x1 - 54, y0 + 480], radius=26, fill="#991B1B")
             draw_vector_icon(d, "warning", x0 + 114, y0 + 426, 48, color="#FACC15")
-            d.text((x0 + 162, y0 + 402), p2_txt[:24], fill="#FEF08A", font=f_pill)
+            d.text((x0 + 162, y0 + 426), right_txt[:28], fill="#FEF08A", font=f_p2, anchor="lm")
 
     elif ctype == "secret_punch":
-        f_top = load_font(FONT_BOLD, 42)
-        t_line = left_txt or "Not 1 random prompt..."
-        tw = d.textlength(t_line, font=f_top)
-        d.text(((W - tw) / 2, y0 + 164), t_line, fill="#475569", font=f_top)
-        f_big = load_font(FONT_BOLD, 102)
-        b_line = stat_raw or "5 STEPS"
-        bw2 = d.textlength(b_line, font=f_big)
-        d.text(((W - bw2) / 2, y0 + 242), b_line, fill="#DC2626", font=f_big)
-        d.rounded_rectangle([W // 2 - 170, y0 + 382, W // 2 + 170, y0 + 394], radius=6, fill="#F5B841")
+        if left_txt:
+            d.text((W // 2, y0 + 186), left_txt, fill="#475569", font=fit_font(d, left_txt, x1 - x0 - 100, (42, 36, 30)), anchor="mm")
+        if stat_raw:
+            d.text((W // 2, y0 + 294), stat_raw, fill="#DC2626", font=fit_font(d, stat_raw, x1 - x0 - 100, (92, 76, 62, 50)), anchor="mm")
+        d.rounded_rectangle([W // 2 - 170, y0 + 378, W // 2 + 170, y0 + 390], radius=6, fill="#F5B841")
         if right_txt:
-            f_sm = load_font(FONT_BOLD, 32)
-            rw = d.textlength(right_txt, font=f_sm)
-            d.text(((W - rw) / 2, y0 + 422), right_txt, fill="#1E293B", font=f_sm)
+            d.text((W // 2, y0 + 440), right_txt, fill="#1E293B", font=fit_font(d, right_txt, x1 - x0 - 100, (34, 29, 25)), anchor="mm")
 
     elif ctype == "checklist":
         raw_items = beat.get("listItems")
-        items = [clean_display_text(x) for x in raw_items if clean_display_text(x)][:5] if isinstance(raw_items, list) and raw_items else []
-        if not items:
-            items = [x for x in [left_txt, right_txt, stat_raw] if x][:3] or ["Step 1: Validate Topic", "Step 2: Structure Outline", "Step 3: Price & Launch"]
-        f_row = load_font(FONT_BOLD, 32)
-        step_gap = (beat_dur * 0.65) / max(1, len(items))
-        row_h = 74 if len(items) <= 4 else 64
-        for idx, itxt in enumerate(items):
-            if local_t >= idx * step_gap * 0.85:
-                ry = y0 + 114 + idx * (row_h + 12)
-                d.rounded_rectangle([x0 + 42, ry, x1 - 42, ry + row_h], radius=18, fill="#FFFFFF", outline="#E2D8C3", width=3)
-                d.ellipse([x0 + 60, ry + 11, x0 + 60 + row_h - 22, ry + row_h - 11], fill="#F5B841")
-                f_n = load_font(FONT_BOLD, 26)
-                d.text((x0 + 78, ry + (row_h - 32) // 2), str(idx + 1), fill="#1C1917", font=f_n)
-                disp = wrap_px(d, itxt, f_row, x1 - x0 - 200, max_lines=1)
-                d.text((x0 + 132, ry + (row_h - 36) // 2), disp[0] if disp else itxt, fill="#1C1917", font=f_row)
+        items = [clean_en(x) for x in raw_items if clean_en(x)][:5] if isinstance(raw_items, list) else []
+        n = len(items)
+        if n > 0:
+            row_h = 62 if n >= 5 else 72
+            gap = 11 if n >= 5 else 15
+            f_row = load_font(FONT_BOLD, 28 if n >= 5 else 31)
+            step_gap = (beat_dur * 0.56) / max(1, n)
+            for idx, itxt in enumerate(items):
+                if local_t >= idx * step_gap * 0.72:
+                    ry = y0 + 104 + idx * (row_h + gap)
+                    d.rounded_rectangle([x0 + 40, ry, x1 - 40, ry + row_h], radius=18, fill="#FFFFFF", outline="#E2D8C3", width=3)
+                    ncx, ncy = x0 + 80, ry + row_h // 2
+                    nr = (row_h - 16) // 2
+                    d.ellipse([ncx - nr, ncy - nr, ncx + nr, ncy + nr], fill="#F5B841")
+                    d.text((ncx, ncy), str(idx + 1), fill="#1C1917", font=load_font(FONT_BOLD, 25), anchor="mm")
+                    disp = wrap_px(d, itxt, f_row, x1 - x0 - 180, max_lines=1)
+                    d.text((x0 + 122, ncy), disp[0] if disp else itxt, fill="#1C1917", font=f_row, anchor="lm")
+            d.text((W // 2, y1 - 36), "Save & share this checklist", fill="#64748B", font=load_font(FONT_BOLD, 24), anchor="mm")
 
     elif ctype == "cta_gift":
-        draw_vector_icon(d, "gift", x1 - 92, y0 + 72, 68, color="#DC2626")
-        f_big = load_font(FONT_BOLD, 66)
-        headline = stat_raw or 'COMMENT "PROMPT"'
-        hl_lines = wrap_px(d, headline, f_big, x1 - x0 - 100, max_lines=1)
-        ht = hl_lines[0] if hl_lines else headline
-        hw = d.textlength(ht, font=f_big)
-        d.text(((W - hw) / 2, y0 + 148), ht, fill="#DC2626", font=f_big)
+        draw_vector_icon(d, "gift", x1 - 88, y0 + 68, 66, color="#DC2626")
+        kw_label = f'COMMENT "{keyword}"'
+        max_kw_w = (x1 - x0) - 240
+        f_kw = fit_font(d, kw_label, max_kw_w, (54, 48, 42, 36, 32))
+        kw_w = d.textlength(kw_label, font=f_kw)
+        total_row_w = kw_w + 178
+        row_x0 = (W - total_row_w) / 2
+        d.rounded_rectangle([row_x0 - 26, y0 + 124, row_x0 + total_row_w + 26, y0 + 258],
+                            radius=36, fill="#1C1917", outline="#F5B841", width=5)
+        d.text((row_x0 + kw_w / 2, y0 + 191), kw_label, fill="#FACC15", font=f_kw, anchor="mm")
+        d.text((row_x0 + kw_w + 42, y0 + 191), "OR", fill="#FFFFFF", font=load_font(FONT_BOLD, 30), anchor="mm")
+        flame_pulse = 1.0 + 0.08 * math.sin(t_sec * 6.5)
+        draw_flame_badge(d, row_x0 + kw_w + 128, y0 + 191, radius=41, pulse=flame_pulse)
 
-        f_sub = load_font(FONT_BOLD, 34)
-        sub_line = left_txt or "or drop a fire emoji for instant link"
-        sw = d.textlength(sub_line, font=f_sub)
-        sx = (W - sw) / 2
-        d.text((sx, y0 + 242), sub_line, fill="#1E293B", font=f_sub)
-        draw_vector_icon(d, "flame", sx - 32, y0 + 260, 34, color="#EA580C")
+        sub_line = left_txt or f'Drop "{keyword}" or a fire emoji below'
+        d.text((W // 2, y0 + 302), sub_line, fill="#1E293B", font=fit_font(d, sub_line, x1 - x0 - 90, (32, 28, 25)), anchor="mm")
 
-        # Animated DM Toast Bubble slides in halfway
-        if local_t >= 0.45:
-            d.rounded_rectangle([x0 + 110, y0 + 318, x1 - 110, y0 + 394], radius=36, fill="#15803D")
-            draw_vector_icon(d, "check", x0 + 160, y0 + 356, 40, color="#FFFFFF", bg="#166534")
-            f_t = load_font(FONT_BOLD, 30)
-            msg = "Exact link sent straight to your DM"
-            mw = d.textlength(msg, font=f_t)
-            d.text(((W - mw) / 2 + 22, y0 + 338), msg, fill="#FFFFFF", font=f_t)
+        if local_t >= 0.30:
+            d.rounded_rectangle([x0 + 96, y0 + 344, x1 - 96, y0 + 420], radius=38, fill="#15803D")
+            draw_vector_icon(d, "check", x0 + 146, y0 + 382, 42, color="#FFFFFF", bg="#166534")
+            d.text((W // 2 + 22, y0 + 382), "Exact link sent straight to your DM", fill="#FFFFFF", font=load_font(FONT_BOLD, 30), anchor="mm")
 
-        f_bot = load_font(FONT_BOLD, 28)
-        b_msg = right_txt or f"Follow for Day {day_num + 1}/100"
-        bw3 = d.textlength(b_msg, font=f_bot)
-        d.text(((W - bw3) / 2, y0 + 440), b_msg, fill="#64748B", font=f_bot)
+        foot = right_txt or f"Day {day_num}/100  •  Follow for Day {day_num + 1}"
+        d.text((W // 2, y0 + 478), foot, fill="#64748B", font=load_font(FONT_BOLD, 28), anchor="mm")
 
     else:  # vs_split
         if stat_raw:
-            f_stat = load_font(FONT_BOLD, 56)
-            sw = d.textlength(stat_raw, font=f_stat)
-            d.text(((W - sw) / 2, y0 + 108), stat_raw, fill="#0F172A", font=f_stat)
-        d.rounded_rectangle([x0 + 36, y0 + 198, W // 2 - 14, y1 - 54], radius=24, fill="#BE123C")
-        d.rounded_rectangle([W // 2 + 14, y0 + 198, x1 - 36, y1 - 54], radius=24, fill="#15803D")
-        draw_vector_icon(d, "cross", x0 + 88, y0 + 248, 42, color="#FFFFFF", bg="#9F1239")
-        draw_vector_icon(d, "check", W // 2 + 66, y0 + 248, 42, color="#FFFFFF", bg="#166534")
-        f_p = load_font(FONT_BOLD, 33)
-        for li, ln in enumerate(wrap_px(d, left_txt or "1 Prompt = Waste", f_p, 385, max_lines=3)):
+            d.text((W // 2, y0 + 144), stat_raw, fill="#0F172A", font=fit_font(d, stat_raw, x1 - x0 - 110, (56, 48, 42)), anchor="mm")
+        d.rounded_rectangle([x0 + 36, y0 + 196, W // 2 - 14, y1 - 54], radius=24, fill="#BE123C")
+        d.rounded_rectangle([W // 2 + 14, y0 + 196, x1 - 36, y1 - 54], radius=24, fill="#15803D")
+        draw_vector_icon(d, "cross", x0 + 88, y0 + 246, 42, color="#FFFFFF", bg="#9F1239")
+        draw_vector_icon(d, "check", W // 2 + 66, y0 + 246, 42, color="#FFFFFF", bg="#166534")
+        f_p = load_font(FONT_BOLD, 32)
+        for li, ln in enumerate(wrap_px(d, left_txt, f_p, 385, max_lines=3)):
             d.text((x0 + 62, y0 + 296 + li * 48), ln, fill="#FFFFFF", font=f_p)
-        for li, ln in enumerate(wrap_px(d, right_txt or "5 Steps = Sales", f_p, 385, max_lines=3)):
+        for li, ln in enumerate(wrap_px(d, right_txt, f_p, 385, max_lines=3)):
             d.text((W // 2 + 40, y0 + 296 + li * 48), ln, fill="#FFFFFF", font=f_p)
 
     return Image.alpha_composite(frame_rgba, overlay)
 
 
-def draw_karaoke_caption(frame_rgba, w_timings, t_sec, highlight_fallback=""):
-    if not w_timings:
+def draw_karaoke_caption(frame_rgba, chunks, t_sec, keyword):
+    if not chunks:
         return frame_rgba
-
-    # Determine active word index
-    active_idx = 0
-    for i, (s0, s1, _) in enumerate(w_timings):
+    active_chunk = chunks[-1]
+    for ch in chunks:
+        if t_sec <= ch[-1][1] + 0.12:
+            active_chunk = ch
+            break
+    local_idx = 0
+    for i, (s0, _, _) in enumerate(active_chunk):
         if t_sec >= s0:
-            active_idx = i
+            local_idx = i
 
-    # Group into crisp chunks of max 6 words so captions stay 1-2 short punchy lines
-    chunk_size = 6
-    c_start = (active_idx // chunk_size) * chunk_size
-    c_end = min(len(w_timings), c_start + chunk_size)
-    chunk_words = [clean_display_text(w_timings[i][2]) for i in range(c_start, c_end)]
-    chunk_words = [w for w in chunk_words if w]
-    if not chunk_words:
-        return frame_rgba
-    local_active = min(len(chunk_words) - 1, active_idx - c_start)
-
+    words = [item[2] for item in active_chunk]
     overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(overlay)
-    f_sub = load_font(FONT_BOLD, 44)
+    f_sub = load_font(FONT_BOLD, 43)
     space_w = d.textlength(" ", font=f_sub)
 
-    # Split chunk into 1 or 2 balanced lines fitting inside 860px safe width
     max_line_w = 840
-    lines = []
-    cur = []
-    cur_w = 0
-    for idx, w in enumerate(chunk_words):
+    lines, cur, cur_w = [], [], 0
+    for idx, w in enumerate(words):
         ww = d.textlength(w, font=f_sub)
         add_w = ww if not cur else space_w + ww
         if cur and cur_w + add_w > max_line_w and len(lines) == 0:
@@ -857,24 +1150,26 @@ def draw_karaoke_caption(frame_rgba, w_timings, t_sec, highlight_fallback=""):
     y_top = 1368
     box_h = 44 + len(lines) * line_h
     d.rounded_rectangle(
-        [78, y_top, W - 78, y_top + box_h],
+        [72, y_top, W - 72, y_top + box_h],
         radius=26,
-        fill=(26, 20, 16, 238),
-        outline=(78, 64, 52, 220),
+        fill=(24, 18, 14, 242),
+        outline=(92, 76, 62, 230),
         width=3,
     )
 
+    kw_low = keyword.lower()
     for r_i, line in enumerate(lines):
         total_w = sum(item[2] for item in line) + space_w * max(0, len(line) - 1)
         x = (W - total_w) / 2
         y = y_top + 22 + r_i * line_h
         for idx, w, ww in line:
-            is_active = (idx == local_active) or (
-                highlight_fallback and highlight_fallback.lower() in w.lower() and idx == local_active
-            )
-            if is_active:
+            is_kw = kw_low and kw_low in re.sub(r"[^a-z0-9_]", "", w.lower())
+            if idx == local_idx:
                 d.rounded_rectangle([x - 10, y - 6, x + ww + 10, y + 52], radius=14, fill="#FACC15")
                 d.text((x, y - 2), w, fill="#1C1917", font=f_sub)
+            elif is_kw:
+                d.rounded_rectangle([x - 8, y - 4, x + ww + 8, y + 50], radius=12, outline="#F5B841", width=3)
+                d.text((x, y), w, fill="#FACC15", font=f_sub)
             else:
                 d.text((x, y), w, fill="#FFFFFF", font=f_sub)
             x += ww + space_w
@@ -882,124 +1177,79 @@ def draw_karaoke_caption(frame_rgba, w_timings, t_sec, highlight_fallback=""):
     return Image.alpha_composite(frame_rgba, overlay)
 
 
-def generate_cover(day_num, headline, keyword, price, challenge_goal):
-    cov = draw_room_rgba(1.2, 0.0, 1.0)
-    cov = draw_avatar_and_laptop(cov, "celebrate", "grin_squint", 0.0, False, 0.5, 1.0, f"topmate: Rs.{price}")
+def generate_cover(room_static, desk_static, day_num, headline, keyword, price_str, challenge_goal):
+    cov = room_static.copy()
+    draw_live_ambient(cov, 1.2)
+    av = render_avatar_patch(POSE_TARGETS["celebrate"], "grin_squint", 0.0, False, 0.4)
+    cov.alpha_composite(av, dest=(AV_X, AV_Y))
+    cov.alpha_composite(desk_static, dest=(0, 1120))
+    draw_live_desk_overlays(cov, 0.4, "TOPMATE", f"LIVE - {price_str}", True)
     draw_hud(cov, day_num, challenge_goal)
     d = ImageDraw.Draw(cov)
-    d.rounded_rectangle([54, 166, W - 54, 712], radius=34, fill=(251, 247, 238, 255), outline="#E2D8C3", width=4)
-    f_h = load_font(FONT_BOLD, 62)
-    for i, line in enumerate(wrap_px(d, headline.upper(), f_h, W - 200, max_lines=3)):
-        d.text((96, 214 + i * 78), line, fill="#0F172A", font=f_h)
-    d.rounded_rectangle([88, 496, W // 2 - 14, 668], radius=24, fill="#BE123C")
-    d.rounded_rectangle([W // 2 + 14, 496, W - 88, 668], radius=24, fill="#15803D")
+    d.rounded_rectangle([54, 162, W - 54, 710], radius=34, fill=(251, 247, 238, 255), outline="#E2D8C3", width=4)
+    f_h = load_font(FONT_BOLD, 58)
+    for i, line in enumerate(wrap_px(d, headline.upper(), f_h, W - 190, max_lines=3)):
+        d.text((96, 212 + i * 74), line, fill="#0F172A", font=f_h)
+    d.rounded_rectangle([88, 494, W // 2 - 14, 668], radius=24, fill="#BE123C")
+    d.rounded_rectangle([W // 2 + 14, 494, W - 88, 668], radius=24, fill="#15803D")
     f_p = load_font(FONT_BOLD, 34)
-    d.text((120, 536), "OLD WAY =", fill="#FFFFFF", font=f_p)
-    d.text((120, 582), "0 SALES", fill="#FEF08A", font=f_p)
-    d.text((W // 2 + 46, 536), "AI SYSTEM =", fill="#FFFFFF", font=f_p)
-    d.text((W // 2 + 46, 582), f"Rs.{price} KIT", fill="#FEF08A", font=f_p)
-    d.rounded_rectangle([78, 1380, W - 78, 1484], radius=28, fill="#1C1917", outline="#FACC15", width=4)
-    cta = f'COMMENT "{keyword.upper()}" BELOW'
-    f_c = load_font(FONT_BOLD, 38)
+    d.text((120, 534), "OLD WAY =", fill="#FFFFFF", font=f_p)
+    d.text((120, 580), "NO SYSTEM", fill="#FEF08A", font=f_p)
+    d.text((W // 2 + 46, 534), "THIS KIT =", fill="#FFFFFF", font=f_p)
+    d.text((W // 2 + 46, 580), f"{price_str} ONLY", fill="#FEF08A", font=f_p)
+    cta = f'COMMENT "{keyword}" OR'
+    f_c = fit_font(d, cta, W - 300, (38, 34, 30))
     cw = d.textlength(cta, font=f_c)
-    cx = (W - cw) / 2
-    d.text((cx, 1412), cta, fill="#FACC15", font=f_c)
-    draw_vector_icon(d, "flame", cx - 34, 1432, 34, color="#EA580C")
+    d.rounded_rectangle([84, 1380, W - 84, 1492], radius=36, fill="#1C1917", outline="#FACC15", width=5)
+    d.text((W // 2 - 44, 1436), cta, fill="#FACC15", font=f_c, anchor="mm")
+    draw_flame_badge(d, int(W // 2 + cw / 2 - 2), 1436, radius=34, pulse=1.0)
     os.makedirs("output", exist_ok=True)
     cov.convert("RGB").save("output/cover.jpg", "JPEG", quality=93)
-
-
-def normalize_beats(data, fallback_script, day_num, keyword, price):
-    raw_beats = data.get("beats")
-    if not isinstance(raw_beats, list) or not raw_beats:
-        return [
-            {
-                "narration": f"This 5-step AI system got my first Rs.{price} sale online.",
-                "emotion": "excited", "pose": "arms_up", "expression": "happy_d",
-                "cardType": "counter", "cardBadge": f"DAY {day_num} PROOF",
-                "bigStat": f"Rs.{price}", "leftPill": "First digital sale with AI",
-                "rightPill": "Copy-paste ready", "laptopText": f"topmate: Rs.{price}", "sfx": "coin_roll",
-            },
-            {
-                "narration": "Most people just ask AI: write an ebook. Result? Generic boring text.",
-                "emotion": "sigh", "pose": "hands_hips", "expression": "sad_frown",
-                "cardType": "red_pills", "cardBadge": "THE MISTAKE",
-                "bigStat": "RESULT?", "leftPill": "BORING OUTPUT", "rightPill": "SALES: 0",
-                "laptopText": "draft: failed", "sfx": "fail_thud",
-            },
-            {
-                "narration": "Here is the real secret. It is not one prompt. It is 5 steps.",
-                "emotion": "whisper", "pose": "hand_chest", "expression": "focused_smile",
-                "cardType": "secret_punch", "cardBadge": "REAL SECRET",
-                "bigStat": "5 STEPS", "leftPill": "Not 1 random prompt...",
-                "rightPill": "Simple repeatable system", "laptopText": "secret: loaded",
-                "sfx": "whisper_whoosh", "dimRoom": True,
-            },
-            {
-                "narration": "Step 1 topic test. Step 2 outline. Step 3 draft. Step 4 title and price.",
-                "emotion": "punchy", "pose": "high_point", "expression": "happy_d",
-                "cardType": "checklist", "cardBadge": "5-STEP SYSTEM",
-                "listItems": ["Topic test (will people pay?)", "Crisp outline", "Fast chapter draft", "Hook title + pricing"],
-                "laptopText": "building kit...", "sfx": "pill_pop",
-            },
-            {
-                "narration": f"Comment {keyword} or drop a fire emoji below and I will DM the exact link. Day {day_num} of 100.",
-                "emotion": "upbeat", "pose": "wave", "expression": "grin_squint",
-                "cardType": "cta_gift", "cardBadge": "FREE LINK IN DM",
-                "bigStat": f'COMMENT "{keyword}"', "leftPill": "or drop a fire emoji for link",
-                "rightPill": f"Follow for Day {day_num + 1}/100", "laptopText": "topmate: ready!", "sfx": "chime",
-            },
-        ]
-
-    # Backward compatibility with older 5-beat Agent 2 payloads
-    out = []
-    for i, b in enumerate(raw_beats):
-        nb = dict(b)
-        nb.setdefault("cardType", FALLBACK_CARD_CYCLE[i % len(FALLBACK_CARD_CYCLE)])
-        raw_pose = str(nb.get("pose", "")).lower().strip()
-        if raw_pose == "point":
-            raw_pose = "thumb_point"
-        elif raw_pose == "chest":
-            raw_pose = "hand_chest"
-        elif not raw_pose:
-            raw_pose = FALLBACK_POSE_CYCLE[i % len(FALLBACK_POSE_CYCLE)]
-        nb["pose"] = raw_pose
-        nb.setdefault("expression", "focused_smile" if nb.get("emotion") == "whisper" else "happy_d")
-        nb.setdefault("emotion", "whisper" if nb.get("dimRoom") else "conversational")
-        nb.setdefault("laptopText", "gemini: building..." if i < len(raw_beats) - 2 else f"topmate: Rs.{price}")
-        if not nb.get("narration"):
-            nb["narration"] = nb.get("subtitle") or ""
-        out.append(nb)
-
-    if not any(b.get("narration", "").strip() for b in out) and fallback_script:
-        out[0]["narration"] = fallback_script
-    return out
 
 
 async def main():
     raw_env = os.environ.get("REEL_PAYLOAD", "{}").strip()
     data = json.loads(raw_env) if raw_env else {}
-    fallback_script = data.get(
-        "voiceoverScript",
-        "This 5-step AI system got my first digital product sale. Comment PROMPT below.",
-    )
-    voice = data.get("voiceId", "en-IN-PrabhatNeural")
-    day_num = int(data.get("challengeDay", 18))
-    keyword = str(data.get("dmKeyword", "PROMPT")).upper().strip() or "PROMPT"
-    price = str(data.get("price", "199")).strip() or "199"
-    challenge_goal = str(data.get("challengeGoal", "Rs.1.5L challenge"))
 
-    beats = normalize_beats(data, fallback_script, day_num, keyword, price)
-    wav_path, total_sec, amps, timeline = await build_audio_timeline(beats, fallback_script, voice)
+    # Strictly enforce real Google Sheets product payload (ZERO fake fallback products!)
+    product_title = clean_en(data.get("productTitle", ""))
+    keyword = clean_keyword(data.get("dmKeyword", ""))
+    price_num = clean_price_num(data.get("price", ""))
+    raw_beats = data.get("beats")
+    if not product_title or not keyword or not price_num or not isinstance(raw_beats, list) or not raw_beats:
+        raise ValueError(
+            "Missing real PRODUCTS spreadsheet fields in REEL_PAYLOAD "
+            "(required: productTitle, dmKeyword, price, beats). "
+            "Run through Agent 2 or paste a valid product JSON payload."
+        )
+
+    day_num = int(data.get("challengeDay") or compute_default_day())
+    lang_mode = str(data.get("langMode", "TENGLISH")).upper().strip()
+    voice = data.get("voiceId") or ("te-IN-MohanNeural" if lang_mode in ("TENGLISH", "TELUGU") else "en-IN-PrabhatNeural")
+    price_str = format_price(price_num)
+    challenge_goal = clean_goal_label(data.get("challengeGoal", "Rs.1.5L challenge"))
+    cover_headline = clean_en(data.get("coverHeadline") or product_title)
+
+    beats = []
+    for i, b in enumerate(raw_beats):
+        nb = dict(b)
+        lt = clean_en(nb.get("laptopText", ""))
+        if not nb.get("laptopTop"):
+            if ":" in lt:
+                p1, p2 = lt.split(":", 1)
+                nb["laptopTop"], nb["laptopBottom"] = p1.strip()[:14], p2.strip()[:14]
+            else:
+                nb["laptopTop"] = "TOPMATE" if i >= len(raw_beats) - 2 else "SKILLVAULT"
+                nb["laptopBottom"] = lt[:14] if lt else f"{price_str} KIT"
+        nb["pose"] = resolve_pose_name(nb.get("pose"))
+        beats.append(nb)
+
+    wav_path, total_sec, amps, timeline = await build_master_audio(beats, voice)
     total_frames = max(FPS * 4, int(total_sec * FPS))
 
-    generate_cover(
-        day_num,
-        data.get("coverHeadline", "5 AI PROMPTS FOR FIRST SALE"),
-        keyword,
-        price,
-        challenge_goal,
-    )
+    room_static = build_static_room()
+    desk_static = build_static_desk()
+    generate_cover(room_static, desk_static, day_num, cover_headline, keyword, price_str, challenge_goal)
 
     os.makedirs("output", exist_ok=True)
     log_file = open("ffmpeg_log.txt", "wb")
@@ -1009,8 +1259,8 @@ async def main():
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS),
             "-i", "-",
             "-i", wav_path,
-            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "21",
-            "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", "-shortest",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
             "output/reel.mp4",
         ],
         stdin=subprocess.PIPE,
@@ -1018,51 +1268,57 @@ async def main():
         stderr=log_file,
     )
 
-    dim_cur = 0.0
-    zoom_cur = 1.0
-    t_idx = 0
+    dim_cur, zoom_cur, t_idx = 0.0, 1.0, 0
+    prev_pose = "thumb_point"
 
     for f_idx in range(total_frames):
         t_sec = f_idx / float(FPS)
+        prev_idx = t_idx
         while t_idx < len(timeline) - 1 and t_sec >= timeline[t_idx]["end_s"]:
             t_idx += 1
+        if t_idx != prev_idx:
+            prev_pose = timeline[prev_idx]["beat"].get("pose", "thumb_point")
+
         seg = timeline[t_idx]
         beat = seg["beat"]
         local_t = max(0.0, t_sec - seg["start_s"])
 
-        # Smooth room dim & zoom transitions for whisper beats
-        wants_dim = bool(beat.get("dimRoom")) or beat.get("emotion") in ("whisper", "warm_whisper")
-        dim_target = 1.0 if wants_dim else 0.0
-        zoom_target = 1.055 if wants_dim else 1.0
-        dim_cur += (dim_target - dim_cur) * 0.14
-        zoom_cur += (zoom_target - zoom_cur) * 0.12
+        wants_dim = bool(beat.get("dimRoom")) or str(beat.get("emotion", "")).lower() in ("whisper", "warm_whisper")
+        dim_cur += ((1.0 if wants_dim else 0.0) - dim_cur) * 0.14
+        zoom_cur += ((1.055 if wants_dim else 1.0) - zoom_cur) * 0.12
 
-        # Pose overrides for intro hook & outro visual loop
-        pose = beat.get("pose", "thumb_point")
+        cur_pose = beat.get("pose", "thumb_point")
+        # Iconic hook pose & seamless visual loop ending pose
         if t_idx == 0 and local_t > 1.7:
-            pose = "arms_up"
+            prev_pose, cur_pose = "thumb_point", "arms_up"
         if t_idx == len(timeline) - 1 and seg["dur_s"] - local_t < 1.8:
-            pose = "arms_up"
+            prev_pose, cur_pose = beat.get("pose", "wave"), "arms_up"
 
         amp = amps[f_idx] if f_idx < len(amps) else 0.0
-        blink = (f_idx % 78) in (0, 1, 2)
+        blink = (f_idx % 76) in (0, 1, 2)
+        p_params = interp_pose(prev_pose, cur_pose, local_t, t_sec, amp)
 
-        frame = draw_room_rgba(t_sec, dim_cur, zoom_cur)
-        frame = draw_avatar_and_laptop(
-            frame,
-            pose,
-            beat.get("expression", "happy_d"),
-            amp,
-            blink,
-            t_sec,
-            local_t,
-            clean_display_text(beat.get("laptopText", "SkillVault AI")),
-        )
-        draw_hud(frame, day_num, challenge_goal)
-        frame = draw_solid_card(frame, beat, local_t, seg["dur_s"], day_num)
-        frame = draw_karaoke_caption(frame, seg["word_timings"], t_sec, beat.get("highlightWord", ""))
+        scene = room_static.copy()
+        draw_live_ambient(scene, t_sec)
+        av_patch = render_avatar_patch(p_params, beat.get("expression", "happy_d"), amp, blink, t_sec)
+        scene.alpha_composite(av_patch, dest=(AV_X, AV_Y))
+        scene.alpha_composite(desk_static, dest=(0, 1120))
+        status_ok = bool(beat.get("statusOk", "fail" not in str(beat.get("cardType", "")).lower() and "red" not in str(beat.get("cardType", "")).lower()))
+        draw_live_desk_overlays(scene, t_sec, beat.get("laptopTop", "TOPMATE"), beat.get("laptopBottom", price_str), status_ok)
 
-        proc.stdin.write(frame.convert("RGB").tobytes())
+        if zoom_cur > 1.001:
+            nw, nh = int(W / zoom_cur), int(H / zoom_cur)
+            left, top = (W - nw) // 2, (H - nh) // 2
+            scene = scene.crop((left, top, left + nw, top + nh)).resize((W, H), Image.Resampling.BILINEAR)
+        if dim_cur > 0.01:
+            shade = Image.new("RGBA", (W, H), (14, 10, 8, int(min(84, 58 * dim_cur))))
+            scene = Image.alpha_composite(scene, shade)
+
+        draw_hud(scene, day_num, challenge_goal)
+        scene = draw_solid_card(scene, beat, local_t, seg["dur_s"], t_sec, day_num, keyword, price_str)
+        scene = draw_karaoke_caption(scene, seg["chunks"], t_sec, keyword)
+
+        proc.stdin.write(scene.convert("RGB").tobytes())
 
     proc.stdin.close()
     rc = proc.wait()
