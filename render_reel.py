@@ -768,7 +768,7 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
         if params["rh"] != "relaxed":
             draw_ss_hand(d, params["rw"], params["rh"], skin, skin_shade, ink, flip=-1)
 
-     if params.get("sparkles"):
+    if params.get("sparkles"):
         draw_vector_icon(d, "sparkle", 112 * s, (192 + oy) * s, 40 * s, color="#FACC15")
         draw_vector_icon(d, "sparkle", 688 * s, (192 + oy) * s, 40 * s, color="#FACC15")
 
