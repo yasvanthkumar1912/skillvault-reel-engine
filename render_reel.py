@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from datetime import datetime, timedelta, timezone
 import inspect
 import json
@@ -8,6 +9,8 @@ import random
 import re
 import struct
 import subprocess
+import urllib.error
+import urllib.request
 import wave
 import edge_tts
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
@@ -193,13 +196,12 @@ def draw_vector_icon(d, kind, cx, cy, size, color="#FFFFFF", bg=None, scale=1.0)
 
 def draw_flame_badge(d, cx, cy, radius=40, pulse=1.0):
     rr = radius * pulse
-    # Soft outer glow ring
     d.ellipse([cx - rr - 6, cy - rr - 6, cx + rr + 6, cy + rr + 6], fill=(249, 115, 22, 85))
     d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill="#FEF3C7", outline="#EA580C", width=5)
     draw_vector_icon(d, "flame", cx, cy + 2, rr * 1.38)
 
 
-# ---------------- AUDIO: ONE CONTINUOUS STREAM + DEEP AMBIENT BED ----------------
+# ---------------- AUDIO: GEMINI TTS + EDGE-TTS FALLBACK + DEEP AMBIENT BED ----------------
 
 def read_wav_samples(wav_path):
     with wave.open(wav_path, "rb") as wf:
@@ -219,11 +221,79 @@ def write_wav_samples(wav_path, samples):
 
 
 async def synth_continuous_tts(full_text, voice, out_mp3):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if api_key:
+        tts_voice = os.environ.get("GEMINI_TTS_VOICE", "Puck").strip() or "Puck"
+        url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash-tts:generateContent"
+        payload = {
+            "contents": [{"parts": [{"text": full_text}]}],
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {
+                        "prebuiltVoiceConfig": {"voiceName": tts_voice}
+                    }
+                },
+            },
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            method="POST",
+        )
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                parts = body["candidates"][0]["content"]["parts"]
+                inline = next((p["inlineData"] for p in parts if "inlineData" in p), None)
+                if not inline:
+                    raise RuntimeError(f"No inlineData audio in Gemini response: {str(body)[:300]}")
+                audio_bytes = base64.b64decode(inline["data"])
+                mime = str(inline.get("mimeType", "")).lower()
+                raw_path = "gemini_tts_raw.bin"
+                with open(raw_path, "wb") as rf:
+                    rf.write(audio_bytes)
+
+                if "pcm" in mime or "l16" in mime:
+                    m_rate = re.search(r"rate=(\d+)", mime)
+                    in_rate = m_rate.group(1) if m_rate else "24000"
+                    cmd = [
+                        "ffmpeg", "-y", "-f", "s16le", "-ar", in_rate, "-ac", "1",
+                        "-i", raw_path, "-c:a", "libmp3lame", "-q:a", "2", out_mp3,
+                    ]
+                else:
+                    cmd = [
+                        "ffmpeg", "-y", "-i", raw_path,
+                        "-c:a", "libmp3lame", "-q:a", "2", out_mp3,
+                    ]
+                proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                if proc.returncode != 0:
+                    raise RuntimeError(f"FFmpeg decode failed ({mime}): {proc.stderr[-500:]}")
+                if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
+                    print(f"[TTS] Gemini TTS succeeded ({mime}, {os.path.getsize(out_mp3)} bytes)")
+                    return []
+                raise RuntimeError("Gemini TTS output MP3 was empty.")
+            except urllib.error.HTTPError as e:
+                err_txt = e.read().decode("utf-8", errors="ignore")[:500]
+                print(f"[TTS] Gemini attempt {attempt + 1} HTTP {e.code}: {err_txt}")
+            except Exception as e:
+                print(f"[TTS] Gemini attempt {attempt + 1} error: {repr(e)}")
+            await asyncio.sleep(2.5)
+    else:
+        print("[TTS] GEMINI_API_KEY not set in GitHub Secrets; falling back to edge-tts.")
+
+    # Fallback: edge-tts with real error logging so nothing fails silently
     sig = inspect.signature(edge_tts.Communicate.__init__)
+    last_err = None
     for attempt in range(3):
         try:
             kwargs = {"rate": "+5%", "pitch": "+0Hz", "volume": "+0%"}
-            if attempt < 2 and "boundary" in sig.parameters:
+            if attempt == 0 and "boundary" in sig.parameters:
                 kwargs["boundary"] = "SentenceBoundary"
             comm = edge_tts.Communicate(full_text, voice, **kwargs)
             boundaries = []
@@ -237,10 +307,14 @@ async def synth_continuous_tts(full_text, voice, out_mp3):
                         dur = max(0.05, chunk.get("duration", 0) / 1e7)
                         boundaries.append((ctype, off, off + dur, chunk.get("text", "")))
             if os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
+                print(f"[TTS] edge-tts succeeded on attempt {attempt + 1}")
                 return boundaries
-        except Exception:
-            await asyncio.sleep(1.5)
-    raise RuntimeError("edge-tts failed to synthesize continuous voiceover after 3 attempts.")
+            last_err = RuntimeError("edge-tts wrote an empty or tiny MP3 file.")
+        except Exception as e:
+            last_err = e
+            print(f"[TTS] edge-tts attempt {attempt + 1} error: {repr(e)}")
+        await asyncio.sleep(2.0)
+    raise RuntimeError(f"TTS failed after Gemini/edge-tts attempts. Last error: {repr(last_err)}")
 
 
 def align_beats_to_audio(tts_texts, boundaries, voice_samples):
@@ -257,10 +331,8 @@ def align_beats_to_audio(tts_texts, boundaries, voice_samples):
         cum += lengths[i]
         targets.append(speech_dur * (cum / total_len))
 
-    # Prefer acoustic SentenceBoundary timestamps from the continuous stream
     sent_starts = sorted({round(b[1], 3) for b in boundaries if b[0] == "SentenceBoundary" and b[1] > 0.35})
 
-    # Precompute 40ms RMS energy curve for silence-valley snapping fallback
     win = int(SR * 0.04)
     rms_curve = []
     for pos in range(0, len(voice_samples), win):
@@ -309,7 +381,7 @@ def build_ambient_loop():
     chords = [
         (87.31, 174.61, 220.00, 261.63, 329.63),  # Fmaj7
         (98.00, 196.00, 246.94, 293.66, 329.63),  # G6
-        (82.41, 164.81, 196.00, 246.94, 293.66),  # Em7
+        (82.41, 164.81, 196.00, 246.94, 329.66),  # Em7
         (110.00, 220.00, 261.63, 329.63, 392.00), # Am7
     ]
     buf = [0.0] * loop_n
@@ -322,20 +394,15 @@ def build_ambient_loop():
         for i in range(chord_n):
             u = i / float(chord_n)
             t = i / float(SR)
-            # Smooth click-free edge envelope
             fade_edge = min(1.0, u / 0.08) * min(1.0, (1.0 - u) / 0.08)
             pad_env = (math.sin(math.pi * u) ** 0.4) * fade_edge
 
-            # Deep warm sub-bass gives real headphone/phone-speaker depth
             sub = math.sin(2.0 * math.pi * sub_f * t) * 0.30 * fade_edge
-
-            # Soft electric-piano style warm chord pad
             pad = 0.0
             for pf in pad_fs:
                 pad += math.sin(2.0 * math.pi * pf * t) * 0.085
             pad *= pad_env * (0.9 + 0.1 * math.sin(2.0 * math.pi * 0.75 * t))
 
-            # Gentle rhythmic pulse pluck every 0.5s for momentum
             t_local = t % 0.5
             pluck_f = pad_fs[int(t / 0.5) % len(pad_fs)]
             pluck = math.sin(2.0 * math.pi * pluck_f * t) * math.exp(-t_local * 7.5) * 0.08
@@ -428,7 +495,6 @@ def chunk_timings_smart(w_timings):
 
 
 async def build_master_audio(beats, voice):
-    # Ensure each beat sentence ends cleanly for seamless continuous speech
     tts_parts = []
     for b in beats:
         part = clean_tts(b.get("ttsText") or "")
@@ -449,26 +515,23 @@ async def build_master_audio(beats, voice):
     voice_samples = read_wav_samples(wav_raw)
     beat_windows = align_beats_to_audio(tts_parts, boundaries, voice_samples)
 
-    # Add gentle 0.85s tail so loop/outro breathes cleanly
     tail_n = int(SR * 0.85)
     total_n = len(voice_samples) + tail_n
     total_sec = total_n / float(SR)
 
-    # Build sidechain-ducked continuous warm ambient chord bed
     loop_bed = build_ambient_loop()
     loop_n = len(loop_bed)
     mixed = [0.0] * total_n
     fade_in_n = int(SR * 0.65)
     fade_out_n = int(SR * 1.15)
     duck_env = 0.0
-    block = 240  # 10ms envelope update
+    block = 240
 
     for i in range(0, total_n, block):
         end = min(total_n, i + block)
         v_chunk = voice_samples[i:end] if i < len(voice_samples) else []
         rms = math.sqrt(sum(s * s for s in v_chunk) / max(1, len(v_chunk))) / 32767.0 if v_chunk else 0.0
         duck_env = duck_env * 0.88 + rms * 0.12
-        # Soft bed rises gently during pauses, ducks under speech
         bed_gain = 0.20 if duck_env < 0.025 else max(0.085, 0.19 - duck_env * 0.72)
 
         for k in range(i, end):
@@ -478,7 +541,6 @@ async def build_master_audio(beats, voice):
             b_val = loop_bed[k % loop_n] * bed_gain * f_in * f_out * 32767.0
             mixed[k] = v + b_val
 
-    # Subtle transition SFX right as each card appears
     timeline = []
     for idx, (beat, (s0, s1)) in enumerate(zip(beats, beat_windows)):
         is_last = idx == len(beats) - 1
@@ -515,7 +577,6 @@ async def build_master_audio(beats, voice):
     master_wav = "full_audio.wav"
     write_wav_samples(raw_mix_wav, mixed)
 
-    # Studio EQ + warm depth + gentle compression + Instagram Reels -14 LUFS loudness
     af = (
         "highpass=f=85,"
         "equalizer=f=220:t=q:w=1.2:g=2.5,"
@@ -532,7 +593,6 @@ async def build_master_audio(beats, voice):
     final_sec = len(m_samples) / float(SR)
     spf = max(1, int(SR / FPS))
     amps = []
-    # Analyze raw voice envelope (not music bed!) so avatar mouth moves ONLY when speaking
     for i in range(0, total_n, spf):
         ch = voice_samples[i:i + spf] if i < len(voice_samples) else []
         rms = math.sqrt(sum(s * s for s in ch) / max(1, len(ch))) if ch else 0.0
@@ -616,7 +676,6 @@ def interp_pose(prev_name, cur_name, local_t, t_sec, amp):
         "sparkles": cur_name == "celebrate",
     }
 
-    # Subtle live hand motion tied to pose & speech amplitude
     if cur_name == "wave":
         wx = math.sin(t_sec * 11.5) * 26.0
         out["rw"] = (out["rw"][0] + wx, out["rw"][1] + math.cos(t_sec * 11.5) * 5.0)
@@ -641,7 +700,6 @@ def draw_ss_arm(d, pts, width, sleeve_col="#F5B841", shadow_col="#D99B26", ink="
     for px, py in sp:
         r = w / 2.0
         d.ellipse([px - r, py - r, px + r, py + r], fill=sleeve_col)
-    # Soft inner cuff band
     wx, wy = sp[-1]
     r2 = w * 0.44
     d.ellipse([wx - r2, wy - r2, wx + r2, wy + r2], fill=shadow_col)
@@ -659,11 +717,9 @@ def draw_ss_hand(d, pt, kind="open", skin="#C98755", shade="#B07245", ink="#1C19
         d.ellipse([cx + (-26 * flip - 9) * s, cy - 10 * s, cx + (-26 * flip + 13) * s, cy + 12 * s],
                   fill=skin, outline=ink, width=int(3.2 * s))
     elif kind == "point_up":
-        # Curled side fingers
         for dx in [-14, 0, 12]:
             d.ellipse([cx + (dx - 8) * s, cy - 14 * s, cx + (dx + 8) * s, cy + 6 * s],
                       fill=shade, outline=ink, width=int(3 * s))
-        # Crisp upright index finger
         d.rounded_rectangle([cx - 9 * s, cy - 68 * s, cx + 9 * s, cy - 2 * s],
                             radius=9 * s, fill=skin, outline=ink, width=int(3.5 * s))
         d.ellipse([cx + (-24 * flip - 8) * s, cy - 12 * s, cx + (-24 * flip + 12) * s, cy + 10 * s],
@@ -678,7 +734,6 @@ def draw_ss_hand(d, pt, kind="open", skin="#C98755", shade="#B07245", ink="#1C19
                   fill=skin, outline=ink, width=int(3.8 * s))
         return
 
-    # Clean blended palm base
     d.ellipse([cx - 22 * s, cy - 18 * s, cx + 22 * s, cy + 20 * s],
               fill=skin, outline=ink, width=int(3.5 * s))
     d.ellipse([cx - 17 * s, cy - 14 * s, cx + 17 * s, cy + 15 * s], fill=skin)
@@ -704,7 +759,6 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
     ls = (280 + ox, 442 + oy)
     rs = (520 + ox, 442 + oy)
 
-    # Back arms
     draw_ss_arm(d, [ls, params["le"], params["lw"]], 44, hoodie, hoodie_shade, ink)
     if params["lh"] != "relaxed":
         draw_ss_hand(d, params["lw"], params["lh"], skin, skin_shade, ink, flip=1)
@@ -718,61 +772,46 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
         draw_vector_icon(d, "sparkle", 112 * s, (192 + oy) * s, 40 * s, color="#FACC15")
         draw_vector_icon(d, "sparkle", 688 * s, (192 + oy) * s, 40 * s, color="#FACC15")
 
-    # Torso (sculpted mustard SkillVault hoodie with subtle volume shadow)
     tx0, ty0, tx1, ty1 = (248 + ox) * s, (388 + oy) * s, (552 + ox) * s, (648 + oy) * s
     d.rounded_rectangle([tx0, ty0, tx1, ty1], radius=76 * s, fill=hoodie, outline=ink, width=int(5.2 * s))
-    # Subtle side fold shadow
     d.rounded_rectangle([tx0 + 8 * s, ty0 + 48 * s, tx0 + 54 * s, ty1], radius=34 * s, fill=hoodie_shade)
     d.rounded_rectangle([tx1 - 54 * s, ty0 + 48 * s, tx1 - 8 * s, ty1], radius=34 * s, fill=hoodie_shade)
-    # Soft inner collar hood
     d.pieslice([(344 + ox) * s, (358 + oy) * s, (456 + ox) * s, (434 + oy) * s],
                0, 180, fill=hoodie_shade, outline=ink, width=int(4.2 * s))
-    # Drawstrings
     d.line([((376 + ox) * s, (426 + oy) * s), ((372 + ox) * s, (496 + oy) * s)], fill="#FAF6EE", width=int(6 * s))
     d.line([((424 + ox) * s, (426 + oy) * s), ((428 + ox) * s, (496 + oy) * s)], fill="#FAF6EE", width=int(6 * s))
     d.ellipse([((367 + ox) * s, (492 + oy) * s), ((377 + ox) * s, (504 + oy) * s)], fill="#FAF6EE", outline=ink, width=int(2 * s))
     d.ellipse([((423 + ox) * s, (492 + oy) * s), ((433 + ox) * s, (504 + oy) * s)], fill="#FAF6EE", outline=ink, width=int(2 * s))
-    # SkillVault chest emblem
     draw_vector_icon(d, "shield_logo", (476 + ox) * s, (478 + oy) * s, 56 * s)
 
-    # Foreground arm (for hand_chest pose)
     if params["r_front"]:
         draw_ss_arm(d, [rs, params["re"], params["rw"]], 42, hoodie, hoodie_shade, ink)
         draw_ss_hand(d, params["rw"], params["rh"], skin, skin_shade, ink, flip=-1)
 
-    # Neck + shadow
     d.rectangle([(366 + ox) * s, (340 + oy) * s, (434 + ox) * s, (404 + oy) * s],
                 fill=skin_shade, outline=ink, width=int(4.2 * s))
-    # Ears
     d.ellipse([(250 + ox) * s, (226 + oy) * s, (288 + ox) * s, (278 + oy) * s],
               fill=skin_shade, outline=ink, width=int(4.2 * s))
     d.ellipse([(512 + ox) * s, (226 + oy) * s, (550 + ox) * s, (278 + oy) * s],
               fill=skin_shade, outline=ink, width=int(4.2 * s))
 
-    # Head base (sculpted oval jaw)
     hx0, hy0, hx1, hy1 = (274 + ox) * s, (112 + oy) * s, (526 + ox) * s, (370 + oy) * s
     d.ellipse([hx0, hy0, hx1, hy1], fill=skin, outline=ink, width=int(5.2 * s))
-    # Soft warm forehead lamp highlight + subtle cheek blush
     d.ellipse([(338 + ox) * s, (132 + oy) * s, (462 + ox) * s, (186 + oy) * s], fill=skin_hi)
     d.ellipse([(296 + ox) * s, (270 + oy) * s, (340 + ox) * s, (296 + oy) * s], fill=(224, 112, 92, 95))
     d.ellipse([(460 + ox) * s, (270 + oy) * s, (504 + ox) * s, (296 + oy) * s], fill=(224, 112, 92, 95))
 
-    # Soft sculpted nose
     d.arc([(388 + ox) * s, (246 + oy) * s, (414 + ox) * s, (272 + oy) * s],
           15, 165, fill=skin_shade, width=int(4.5 * s))
 
-    # Back hair volume
     d.pieslice([(268 + ox) * s, (90 + oy) * s, (532 + ox) * s, (274 + oy) * s], 178, 362, fill=ink)
-    # Layered side-swept top curls + sheen highlight
     d.ellipse([(286 + ox) * s, (86 + oy) * s, (418 + ox) * s, (166 + oy) * s], fill=ink)
     d.ellipse([(376 + ox) * s, (82 + oy) * s, (512 + ox) * s, (162 + oy) * s], fill=ink)
     d.arc([(330 + ox) * s, (104 + oy) * s, (458 + ox) * s, (148 + oy) * s],
           195, 325, fill="#3D3631", width=int(7 * s))
-    # Sideburns
     d.polygon([(274 + ox) * s, (192 + oy) * s, (292 + ox) * s, (192 + oy) * s, (286 + ox) * s, (244 + oy) * s], fill=ink)
     d.polygon([(526 + ox) * s, (192 + oy) * s, (508 + ox) * s, (192 + oy) * s, (514 + ox) * s, (244 + oy) * s], fill=ink)
 
-    # Eyes (with directional gaze looking toward cards during points!)
     lx = params["look_x"] * s
     ly = params["look_y"] * s
     if expr == "grin_squint":
@@ -789,7 +828,6 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
             d.ellipse([cx_e - er, cy_e - er, cx_e + er, cy_e + er], fill=ink)
             d.ellipse([cx_e - er * 0.28, cy_e - er * 0.65, cx_e + er * 0.42, cy_e - er * 0.02], fill="#FFFFFF")
 
-    # Modern thick-framed glasses
     d.rounded_rectangle([(294 + ox) * s, (206 + oy) * s, (388 + ox) * s, (270 + oy) * s],
                         radius=16 * s, fill=(255, 255, 255, 34), outline=ink, width=int(7.2 * s))
     d.rounded_rectangle([(412 + ox) * s, (206 + oy) * s, (506 + ox) * s, (270 + oy) * s],
@@ -798,7 +836,6 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
     d.line([((308 + ox) * s, (218 + oy) * s), ((326 + ox) * s, (236 + oy) * s)], fill=(255, 255, 255, 130), width=int(4.2 * s))
     d.line([((426 + ox) * s, (218 + oy) * s), ((444 + ox) * s, (236 + oy) * s)], fill=(255, 255, 255, 130), width=int(4.2 * s))
 
-    # Eyebrows
     if expr == "sad_frown":
         d.line([((310 + ox) * s, (200 + oy) * s), ((370 + ox) * s, (184 + oy) * s)], fill=ink, width=int(6.5 * s))
         d.line([((430 + ox) * s, (184 + oy) * s), ((490 + ox) * s, (200 + oy) * s)], fill=ink, width=int(6.5 * s))
@@ -815,7 +852,6 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
         d.arc([(312 + ox) * s, (182 + oy) * s, (372 + ox) * s, (204 + oy) * s], 190, 350, fill=ink, width=int(6.5 * s))
         d.arc([(428 + ox) * s, (182 + oy) * s, (488 + ox) * s, (204 + oy) * s], 190, 350, fill=ink, width=int(6.5 * s))
 
-    # Lip-synced expressive mouth
     mcx, mcy = (400 + ox) * s, (304 + oy) * s
     if expr == "sad_frown" and mouth_open < 0.30:
         d.arc([mcx - 26 * s, mcy - 8 * s, mcx + 26 * s, mcy + 22 * s], 195, 345, fill=ink, width=int(6 * s))
@@ -839,7 +875,6 @@ def render_avatar_patch(params, expr, mouth_open, blink, t_sec):
 def build_static_room():
     img = Image.new("RGBA", (W, H), "#EBE0C9")
     d = ImageDraw.Draw(img)
-    # Warm lamp cone across wall
     d.rectangle([0, 0, W, 24], fill="#2C241E")
     d.polygon([(270, 0), (810, 0), (1060, 860), (20, 860)], fill="#F7EEDD")
     d.polygon([(380, 0), (700, 0), (910, 610), (170, 610)], fill="#FCF8EC")
@@ -847,7 +882,6 @@ def build_static_room():
     d.pieslice([488, 34, 592, 86], 180, 360, fill="#241F1B")
     d.ellipse([524, 54, 556, 78], fill="#FEF08A")
 
-    # Left shelf & books
     d.rounded_rectangle([38, 968, 404, 998], radius=8, fill="#8F5E38", outline="#5A3920", width=3)
     for col, x1, y1, x2 in [
         ("#C2410C", 60, 858, 90), ("#1D4ED8", 96, 870, 126),
@@ -857,20 +891,17 @@ def build_static_room():
         d.rounded_rectangle([x1, y1, x2, 968], radius=4, fill=col, outline="#1C1917", width=2)
         d.rectangle([x1 + 3, y1 + 18, x2 - 3, y1 + 25], fill="#FEF3C7")
 
-    # Plant
     d.polygon([(268, 912), (348, 912), (336, 968), (280, 968)], fill="#C25934", outline="#1C1917", width=2)
     d.rectangle([262, 904, 354, 918], fill="#B04B28", outline="#1C1917", width=2)
     for lx, ly, rx, ry in [(308, 866, 28, 40), (280, 882, 22, 28), (336, 882, 22, 28)]:
         d.ellipse([lx - rx, ly - ry, lx + rx, ly + ry], fill="#15803D", outline="#14532D", width=2)
 
-    # Sticky note cleanly below card
     d.rounded_rectangle([54, 742, 250, 830], radius=6, fill="#FEF08A", outline="#CA8A04", width=2)
     d.ellipse([142, 734, 162, 754], fill="#DC2626")
     d.text((72, 758), "SkillVault", fill="#1C1917", font=load_font(FONT_BOLD, 21))
     d.text((72, 784), "1 AI system", fill="#57534E", font=load_font(FONT_REG, 19))
     d.text((72, 806), "every day", fill="#57534E", font=load_font(FONT_REG, 19))
 
-    # Right night window
     d.rounded_rectangle([722, 740, 1038, 984], radius=12, fill="#1E293B", outline="#7C5234", width=12)
     d.rectangle([734, 752, 1026, 862], fill="#0F1D32")
     d.rectangle([734, 862, 1026, 972], fill="#1B3050")
@@ -879,7 +910,6 @@ def build_static_room():
     d.rectangle([874, 752, 884, 972], fill="#7C5234")
     d.rectangle([734, 858, 1026, 868], fill="#7C5234")
 
-    # Subtle depth-of-field blur so avatar + cards pop off the room
     return img.filter(ImageFilter.GaussianBlur(radius=1.6))
 
 
@@ -887,26 +917,21 @@ def build_static_desk():
     img = Image.new("RGBA", (W, H - 1120), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
     oy = 1120
-    # Desk mat & thick wooden surface
     d.rectangle([0, 1264 - oy, W, DESK_Y - oy + 6], fill="#244436")
     d.rectangle([0, DESK_Y - oy, W, H - oy], fill="#8E5B3C")
     d.rectangle([0, DESK_Y - oy, W, DESK_Y - oy + 20], fill="#B68259")
     d.rectangle([0, DESK_Y - oy + 20, W, DESK_Y - oy + 34], fill="#6C4329")
-    # Coral mug
     d.rounded_rectangle([54, 1196 - oy, 140, 1296 - oy], radius=16, fill="#E11D48", outline="#1C1917", width=3)
     d.arc([124, 1214 - oy, 162, 1276 - oy], -90, 90, fill="#E11D48", width=10)
     d.rectangle([58, 1198 - oy, 136, 1210 - oy], fill="#3B1D14")
-    # Notebooks
     d.polygon([(176, 1272 - oy), (336, 1252 - oy), (356, 1292 - oy), (194, 1312 - oy)], fill="#FACC15", outline="#1C1917")
     d.polygon([(176, 1292 - oy), (336, 1272 - oy), (356, 1304 - oy), (194, 1324 - oy)], fill="#DC2626", outline="#1C1917")
-    # Laptop chassis
     d.rounded_rectangle([730, 1142 - oy, 1044, 1302 - oy], radius=14, fill="#CBD5E1", outline="#475569", width=5)
     d.rounded_rectangle([746, 1158 - oy, 1028, 1286 - oy], radius=8, fill="#0F172A")
     d.text((790, 1172 - oy), "SKILLVAULT", fill="#94A3B8", font=load_font(FONT_BOLD, 18))
     return img
 
 
-# Precomputed star & dust mote seeds
 STARS = [(762, 786), (812, 816), (866, 778), (784, 882), (880, 846), (988, 886), (842, 908)]
 RNG = random.Random(7)
 MOTES = [(RNG.randint(140, 940), RNG.randint(150, 1050), RNG.uniform(0.0, 6.28), RNG.uniform(14.0, 26.0)) for _ in range(12)]
@@ -918,7 +943,6 @@ def draw_live_ambient(frame_rgba, t_sec):
         pulse = 0.55 + 0.45 * math.sin(t_sec * 2.8 + idx * 1.4)
         sr = max(2, int(5 * pulse))
         d.ellipse([sx - sr, sy - sr, sx + sr, sy + sr], fill="#FEF9C3" if pulse > 0.72 else "#CBD5E1")
-    # Gentle floating warm lamp dust motes
     for mx, my, ph, spd in MOTES:
         y = my - ((t_sec * spd + ph * 20) % 240)
         x = mx + math.sin(t_sec * 0.9 + ph) * 14
@@ -928,12 +952,10 @@ def draw_live_ambient(frame_rgba, t_sec):
 
 def draw_live_desk_overlays(frame_rgba, t_sec, laptop_top, laptop_bottom, status_ok):
     d = ImageDraw.Draw(frame_rgba)
-    # Animated coffee steam
     for idx in range(2):
         wy = int((t_sec * 26 + idx * 24) % 42)
         sx = 84 + idx * 24 + int(math.sin(t_sec * 3.0 + idx) * 6)
         d.line([(sx, 1190 - wy), (sx + 6, 1168 - wy)], fill=(255, 255, 255, 115), width=4)
-    # Live laptop screen status & pulsing LED
     led_col = "#4ADE80" if status_ok else "#F87171"
     if (int(t_sec * 2) % 2) == 0:
         d.ellipse([763, 1175, 781, 1193], fill=led_col)
@@ -1211,7 +1233,6 @@ async def main():
     raw_env = os.environ.get("REEL_PAYLOAD", "{}").strip()
     data = json.loads(raw_env) if raw_env else {}
 
-    # Strictly enforce real Google Sheets product payload (ZERO fake fallback products!)
     product_title = clean_en(data.get("productTitle", ""))
     keyword = clean_keyword(data.get("dmKeyword", ""))
     price_num = clean_price_num(data.get("price", ""))
@@ -1260,7 +1281,8 @@ async def main():
             "-i", "-",
             "-i", wav_path,
             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "20",
-            "-c:a", "aac", "-b:a", "160k", "-movflags", "+faststart", "-shortest",
+            "-c:a", "aac", "-ar", "44100", "-ac", "2", "-b:a", "128k",
+            "-movflags", "+faststart", "-shortest",
             "output/reel.mp4",
         ],
         stdin=subprocess.PIPE,
@@ -1288,7 +1310,6 @@ async def main():
         zoom_cur += ((1.055 if wants_dim else 1.0) - zoom_cur) * 0.12
 
         cur_pose = beat.get("pose", "thumb_point")
-        # Iconic hook pose & seamless visual loop ending pose
         if t_idx == 0 and local_t > 1.7:
             prev_pose, cur_pose = "thumb_point", "arms_up"
         if t_idx == len(timeline) - 1 and seg["dur_s"] - local_t < 1.8:
