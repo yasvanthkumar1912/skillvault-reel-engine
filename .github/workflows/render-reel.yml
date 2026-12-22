@@ -15,9 +15,9 @@ jobs:
   render:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
@@ -29,6 +29,7 @@ jobs:
       - name: Render 9:16 Reel MP4 & Cover JPG
         env:
           REEL_PAYLOAD: ${{ inputs.reel_payload }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python render_reel.py
 
       - name: Publish MP4 & Cover to Repo for Instagram API
