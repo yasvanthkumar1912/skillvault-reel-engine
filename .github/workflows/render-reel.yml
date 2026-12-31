@@ -57,7 +57,6 @@ jobs:
         env:
           REEL_PAYLOAD: ${{ github.event.inputs.reel_payload }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          # Lock voice consistently across ALL Reels: "edge" (100% same voice every time) or "auto" (Gemini -> Edge fallback)
           TTS_ENGINE: "auto"
           GEMINI_TTS_MODEL: "gemini-3.8-flash-tts"
           GEMINI_TTS_VOICE: "Puck"
@@ -73,7 +72,7 @@ jobs:
         run: |
           if [ -f output/render_report.json ]; then cat output/render_report.json; fi
 
-      -- name: Commit & Push output/reel.mp4, cover.jpg & render_report.json
+      - name: Commit & Push output/reel.mp4, cover.jpg & render_report.json
         run: |
           git config user.name "skillvault-bot"
           git config user.email "bot@skillvault.india"
