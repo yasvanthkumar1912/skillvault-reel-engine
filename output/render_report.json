@@ -1,63 +1,16 @@
 {
-  "renderer": "Three.js r170 + Playwright SwiftShader 3D Cinema",
-  "template_id": "template_b_blueprint",
-  "voice_used": "gemini-3.8-flash-tts:Puck",
-  "duration_sec": 32.26,
-  "frames": 774,
-  "gl_res": "720x1280",
+  "renderer": "SkillVault Clean Editorial UI Cards (no WebGL/bloom)",
+  "template_id": "template_a_parable",
+  "voice_used": "edge-tts:en-IN-PrabhatNeural",
+  "duration_sec": 32.03,
+  "frames": 768,
   "output_res": "1080x1920",
-  "effects_active": [
-    "procedural_instancing",
-    "pbr_materials",
-    "normal_mapping",
-    "alpha_transparency",
-    "shadow_mapping",
-    "image_based_lighting",
-    "rain_shading",
-    "planar_reflections",
-    "gpu_particles",
-    "emissive_materials",
-    "hdr_bloom",
-    "volumetric_light",
-    "motion_blur",
-    "colour_grading"
+  "styles_used": [
+    "chat_card",
+    "compare_bars",
+    "chat_card",
+    "chat_card",
+    "cta_card"
   ],
-  "beat_scenes": [
-    {
-      "role": "HOOK",
-      "archetype": "storm_rejection",
-      "mood": "crimson_storm"
-    },
-    {
-      "role": "STEP",
-      "archetype": "blueprint_monolith",
-      "mood": "cyber_teal"
-    },
-    {
-      "role": "STEP",
-      "archetype": "scale_compare",
-      "mood": "gold_breakthrough"
-    },
-    {
-      "role": "STEP",
-      "archetype": "vault_breakthrough",
-      "mood": "royal_indigo"
-    },
-    {
-      "role": "STEP",
-      "archetype": "server_flow",
-      "mood": "emerald_victory"
-    },
-    {
-      "role": "STEP",
-      "archetype": "cta_beacon",
-      "mood": "gold_breakthrough"
-    },
-    {
-      "role": "STEP",
-      "archetype": "cta_beacon",
-      "mood": "emerald_victory"
-    }
-  ],
-  "render_elapsed_sec": 511.2
+  "render_elapsed_sec": 55.5
 }
