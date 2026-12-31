@@ -1,0 +1,14 @@
+{
+  "template_id": "template_b_blueprint",
+  "theme": "midnight_orange",
+  "voice_used": "gemini-3.8-flash-tts:Puck",
+  "duration_sec": 35.9,
+  "frames": 861,
+  "cover": {
+    "preset": "blueprint_stamp",
+    "theme": "midnight_orange",
+    "pose": "think",
+    "expression": "curious_o"
+  },
+  "render_elapsed_sec": 47.9
+}

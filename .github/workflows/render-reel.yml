@@ -1,0 +1,43 @@
+name: Render SkillVault Reel
+
+on:
+  workflow_dispatch:
+    inputs:
+      reel_payload:
+        description: 'JSON payload from n8n Agent 2'
+        required: false
+        default: '{}'
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg, Fonts & Python Libraries
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
+          pip install --upgrade edge-tts pillow
+
+      - name: Render 9:16 Reel MP4 & Cover JPG
+        env:
+          REEL_PAYLOAD: ${{ inputs.reel_payload }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python render_reel.py
+
+      - name: Publish MP4 & Cover to Repo for Instagram API
+        run: |
+          rm -f voice_continuous.* mix_raw.wav full_audio.wav gemini_tts_raw.bin ffmpeg_log.txt
+          git config user.name "SkillVault Bot"
+          git config user.email "bot@skillvault.in"
+          git checkout --orphan latest_render
+          git add -A
+          git commit -m "Render latest Reel & Cover"
+          git push -f origin latest_render:main
