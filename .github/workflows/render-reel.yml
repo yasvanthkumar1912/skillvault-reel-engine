@@ -4,9 +4,13 @@ on:
   workflow_dispatch:
     inputs:
       reel_payload:
-        description: 'JSON payload from n8n Agent 2'
-        required: false
-        default: '{}'
+        description: "JSON payload from n8n Agent 2 Build Render Payload"
+        required: true
+        type: string
+
+concurrency:
+  group: skillvault-reel-render
+  cancel-in-progress: false
 
 permissions:
   contents: write
@@ -14,30 +18,82 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
         with:
-          python-version: '3.11'
+          ref: main
+          fetch-depth: 1
 
-      - name: Install FFmpeg, Fonts & Python Libraries
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Cache Playwright Chromium browser
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-v1
+
+      - name: Install FFmpeg, Python, Playwright Chromium & Three.js r170
         run: |
-          sudo apt-get update && sudo apt-get install -y ffmpeg fonts-dejavu-core
-          pip install --upgrade edge-tts pillow
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          pip install --quiet --upgrade pip
+          pip install --quiet edge-tts pillow playwright
+          npm install --no-save --silent three@0.170.0
+          playwright install chromium
+          playwright install-deps chromium
 
-      - name: Render 9:16 Reel MP4 & Cover JPG
+      - name: Render 3D Cinema Reel & Dynamic Cover
         env:
-          REEL_PAYLOAD: ${{ inputs.reel_payload }}
+          REEL_PAYLOAD: ${{ github.event.inputs.reel_payload }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python render_reel.py
-
-      - name: Publish MP4 & Cover to Repo for Instagram API
+          # Lock voice consistently across ALL Reels: "edge" (100% same voice every time) or "auto" (Gemini -> Edge fallback)
+          TTS_ENGINE: "auto"
+          GEMINI_TTS_MODEL: "gemini-3.8-flash-tts"
+          GEMINI_TTS_VOICE: "Puck"
+          GEMINI_TTS_LANG: "en-IN"
+          GL_WIDTH: "720"
+          GL_HEIGHT: "1280"
+          REEL_FPS: "24"
         run: |
-          rm -f voice_continuous.* mix_raw.wav full_audio.wav gemini_tts_raw.bin ffmpeg_log.txt
-          git config user.name "SkillVault Bot"
-          git config user.email "bot@skillvault.in"
-          git checkout --orphan latest_render
-          git add -A
-          git commit -m "Render latest Reel & Cover"
-          git push -f origin latest_render:main
+          python render_reel_3d.py
+
+      - name: Print Render Report
+        if: always()
+        run: |
+          if [ -f output/render_report.json ]; then cat output/render_report.json; fi
+
+      - name: Commit & Push output/reel.mp4, cover.jpg & render_report.json
+        run: |
+          git config user.name "skillvault-bot"
+          git config user.email "bot@skillvault.india"
+          git add output/reel.mp4 output/cover.jpg output/render_report.json
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "chore: render 3D reel [skip ci]"
+            git pull --rebase origin main
+            git push origin main
+          fi
+
+      - name: Upload Render Artifacts (backup download)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: skillvault-reel-output
+          path: |
+            output/reel.mp4
+            output/cover.jpg
+            output/render_report.json
+            ffmpeg_log.txt
+          retention-days: 5
