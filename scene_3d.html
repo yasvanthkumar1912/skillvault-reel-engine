@@ -1,0 +1,610 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=720, height=1280, initial-scale=1.0" />
+<title>SkillVault 3D VFX Engine</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #050811; }
+  canvas { display: block; width: 100%; height: 100%; }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "./node_modules/three/build/three.module.js",
+    "three/addons/": "./node_modules/three/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+
+const params = new URLSearchParams(location.search);
+const W = parseInt(params.get('w') || '720', 10);
+const H = parseInt(params.get('h') || '1280', 10);
+
+const EFFECTS_ACTIVE = [
+  'procedural_instancing',
+  'pbr_materials',
+  'normal_mapping',
+  'alpha_transparency',
+  'shadow_mapping',
+  'image_based_lighting',
+  'rain_shading',
+  'planar_reflections',
+  'gpu_particles',
+  'emissive_materials',
+  'hdr_bloom',
+  'volumetric_light',
+  'motion_blur',
+  'colour_grading'
+];
+
+// Deterministic PRNG so every render is 100% reproducible
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function() {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(20261231);
+
+// ---------------- RENDERER ----------------
+const renderer = new THREE.WebGLRenderer({
+  antialias: true,
+  powerPreference: 'high-performance',
+  preserveDrawingBuffer: true,
+  alpha: false
+});
+renderer.setPixelRatio(1);
+renderer.setSize(W, H, false);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.12;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x060a14);
+scene.fog = new THREE.FogExp2(0x070d1a, 0.032);
+
+const camera = new THREE.PerspectiveCamera(46, W / H, 0.1, 140);
+camera.position.set(0, 3.2, 13.5);
+
+// ---------------- [6] IMAGE-BASED LIGHTING (IBL via PMREM + RoomEnvironment) ----------------
+try {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  pmrem.compileEquirectangularShader();
+  const roomEnv = new RoomEnvironment();
+  scene.environment = pmrem.fromScene(roomEnv, 0.04).texture;
+  if ('environmentIntensity' in scene) scene.environmentIntensity = 0.72;
+  roomEnv.dispose();
+  pmrem.dispose();
+} catch (e) {
+  console.warn('IBL fallback:', e);
+}
+
+// ---------------- LIGHTS & [5] SHADOW MAPPING ----------------
+const hemiLight = new THREE.HemisphereLight(0x88b4ff, 0x101828, 0.55);
+scene.add(hemiLight);
+
+const keyLight = new THREE.DirectionalLight(0xfff1dc, 2.6);
+keyLight.position.set(7.5, 15.0, 9.0);
+keyLight.castShadow = true;
+keyLight.shadow.mapSize.set(1024, 1024);
+keyLight.shadow.camera.near = 2;
+keyLight.shadow.camera.far = 42;
+keyLight.shadow.camera.left = -16;
+keyLight.shadow.camera.right = 16;
+keyLight.shadow.camera.top = 18;
+keyLight.shadow.camera.bottom = -12;
+keyLight.shadow.bias = -0.0005;
+keyLight.shadow.normalBias = 0.035;
+scene.add(keyLight);
+
+const rimLight = new THREE.DirectionalLight(0x22d3ee, 1.8);
+rimLight.position.set(-9.0, 7.0, -10.0);
+scene.add(rimLight);
+
+const accentPoint = new THREE.PointLight(0xff6b35, 16, 26, 1.6);
+accentPoint.position.set(0, 3.6, 3.5);
+scene.add(accentPoint);
+
+// ---------------- [3] PROCEDURAL NORMAL MAPS & PBR TEXTURES ----------------
+function createProceduralTextures(size, mode) {
+  const hCanvas = document.createElement('canvas');
+  hCanvas.width = size; hCanvas.height = size;
+  const hCtx = hCanvas.getContext('2d');
+  const img = hCtx.createImageData(size, size);
+  const heights = new Float32Array(size * size);
+  const localRng = mulberry32(mode === 'floor' ? 77 : 91);
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      let val = 0;
+      if (mode === 'floor') {
+        const g1 = Math.sin(x * 0.14) * Math.cos(y * 0.14) * 0.15;
+        const g2 = Math.sin(x * 0.37 + y * 0.21) * 0.08;
+        const grain = (localRng() - 0.5) * 0.14;
+        const seamX = (x % 64 < 2) ? -0.35 : 0;
+        const seamY = (y % 64 < 2) ? -0.35 : 0;
+        val = 0.5 + g1 + g2 + grain + seamX + seamY;
+      } else {
+        const brush = Math.sin(y * 1.3 + localRng() * 0.5) * 0.12 + (localRng() - 0.5) * 0.1;
+        const panel = ((x % 64 < 3) || (y % 128 < 3)) ? -0.38 : 0.08;
+        val = 0.5 + brush + panel;
+      }
+      val = Math.max(0, Math.min(1, val));
+      heights[y * size + x] = val;
+      const c = Math.floor(val * 255);
+      const idx = (y * size + x) * 4;
+      img.data[idx] = c; img.data[idx + 1] = c; img.data[idx + 2] = c; img.data[idx + 3] = 255;
+    }
+  }
+  hCtx.putImageData(img, 0, 0);
+
+  const nCanvas = document.createElement('canvas');
+  nCanvas.width = size; nCanvas.height = size;
+  const nCtx = nCanvas.getContext('2d');
+  const nImg = nCtx.createImageData(size, size);
+  const strength = mode === 'floor' ? 2.4 : 2.0;
+
+  const sampleH = (x, y) => {
+    const wx = ((x % size) + size) % size;
+    const wy = ((y % size) + size) % size;
+    return heights[wy * size + wx];
+  };
+
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const dx = (sampleH(x + 1, y) - sampleH(x - 1, y)) * strength;
+      const dy = (sampleH(x, y + 1) - sampleH(x, y - 1)) * strength;
+      let nx = -dx, ny = -dy, nz = 1.0;
+      const len = Math.sqrt(nx * nx + ny * ny + nz * nz);
+      nx /= len; ny /= len; nz /= len;
+      const idx = (y * size + x) * 4;
+      nImg.data[idx] = Math.floor((nx * 0.5 + 0.5) * 255);
+      nImg.data[idx + 1] = Math.floor((ny * 0.5 + 0.5) * 255);
+      nImg.data[idx + 2] = Math.floor((nz * 0.5 + 0.5) * 255);
+      nImg.data[idx + 3] = 255;
+    }
+  }
+  nCtx.putImageData(nImg, 0, 0);
+
+  const normalTex = new THREE.CanvasTexture(nCanvas);
+  normalTex.wrapS = normalTex.wrapT = THREE.RepeatWrapping;
+  normalTex.repeat.set(mode === 'floor' ? 8 : 2, mode === 'floor' ? 12 : 4);
+
+  const roughTex = new THREE.CanvasTexture(hCanvas);
+  roughTex.wrapS = roughTex.wrapT = THREE.RepeatWrapping;
+  roughTex.repeat.set(mode === 'floor' ? 8 : 2, mode === 'floor' ? 12 : 4);
+  return { normalTex, roughTex };
+}
+
+const floorMaps = createProceduralTextures(256, 'floor');
+const metalMaps = createProceduralTextures(256, 'metal');
+
+// ---------------- [8] PLANAR REFLECTIONS + WET PUDDLE SHADING ----------------
+let reflector = null;
+try {
+  const mirrorGeo = new THREE.PlaneGeometry(58, 92);
+  reflector = new Reflector(mirrorGeo, {
+    clipBias: 0.004,
+    textureWidth: 512,
+    textureHeight: 512,
+    color: 0x5c6d8c
+  });
+  reflector.rotation.x = -Math.PI / 2;
+  reflector.position.y = -0.025;
+  scene.add(reflector);
+} catch (e) {
+  console.warn('Reflector fallback:', e);
+}
+
+const wetFloorMat = new THREE.MeshStandardMaterial({
+  color: 0x0b1120,
+  metalness: 0.65,
+  roughness: 0.28,
+  roughnessMap: floorMaps.roughTex,
+  normalMap: floorMaps.normalTex,
+  normalScale: new THREE.Vector2(0.85, 0.85),
+  transparent: true,
+  opacity: 0.62
+});
+const wetFloor = new THREE.Mesh(new THREE.PlaneGeometry(60, 96), wetFloorMat);
+wetFloor.rotation.x = -Math.PI / 2;
+wetFloor.receiveShadow = true;
+scene.add(wetFloor);
+
+// [7] Rain Ripple Shader Layer directly atop wet floor
+const rippleUniforms = {
+  uTime: { value: 0 },
+  uRain: { value: 0.8 },
+  uAccent: { value: new THREE.Color(0x22d3ee) }
+};
+const rippleMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: rippleUniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    void main() {
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform float uRain;
+    uniform vec3 uAccent;
+    varying vec2 vUv;
+    float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    void main() {
+      vec2 grid = vUv * vec2(26.0, 42.0);
+      vec2 id = floor(grid);
+      vec2 f = fract(grid) - 0.5;
+      float r = hash(id);
+      float t = fract(uTime * (0.75 + r * 0.6) + r * 12.0);
+      float dist = length(f);
+      float ring = smoothstep(0.035, 0.0, abs(dist - t * 0.44)) * (1.0 - t);
+      float gridLine = (smoothstep(0.49, 0.5, abs(f.x)) + smoothstep(0.49, 0.5, abs(f.y))) * 0.08;
+      float alpha = (ring * uRain * 0.42 + gridLine * 0.45);
+      vec3 col = mix(vec3(0.55, 0.78, 1.0), uAccent, 0.55);
+      gl_FragColor = vec4(col, alpha);
+    }
+  `
+});
+const ripplePlane = new THREE.Mesh(new THREE.PlaneGeometry(52, 84), rippleMat);
+ripplePlane.rotation.x = -Math.PI / 2;
+ripplePlane.position.y = 0.008;
+scene.add(ripplePlane);
+
+// ---------------- [1] PROCEDURAL INSTANCING: CITY SKYLINE ----------------
+const cityGroup = new THREE.Group();
+scene.add(cityGroup);
+
+const TOWER_COUNT = 140;
+const towerGeo = new THREE.BoxGeometry(1, 1, 1);
+const towerMat = new THREE.MeshStandardMaterial({
+  color: 0x101828,
+  metalness: 0.78,
+  roughness: 0.34,
+  normalMap: metalMaps.normalTex,
+  normalScale: new THREE.Vector2(0.45, 0.45)
+});
+const towerInst = new THREE.InstancedMesh(towerGeo, towerMat, TOWER_COUNT);
+towerInst.castShadow = true;
+towerInst.receiveShadow = true;
+
+const stripGeo = new THREE.BoxGeometry(0.12, 1, 0.12);
+const stripMat = new THREE.MeshBasicMaterial({
+  color: new THREE.Color(0xffffff),
+  toneMapped: false
+});
+const stripInst = new THREE.InstancedMesh(stripGeo, stripMat, TOWER_COUNT);
+
+const dummy = new THREE.Object3D();
+const towerColor = new THREE.Color();
+for (let i = 0; i < TOWER_COUNT; i++) {
+  const side = (i % 2 === 0) ? -1 : 1;
+  const x = side * (5.8 + rng() * 14.0);
+  const z = -34 + rng() * 52;
+  const h = 3.5 + rng() * 18.0;
+  const w = 1.0 + rng() * 2.2;
+  const d = 1.0 + rng() * 2.2;
+  dummy.position.set(x, h / 2, z);
+  dummy.rotation.set(0, 0, 0);
+  dummy.scale.set(w, h, d);
+  dummy.updateMatrix();
+  towerInst.setMatrixAt(i, dummy.matrix);
+
+  dummy.position.set(x - side * (w * 0.51), h * 0.52, z + d * 0.45);
+  dummy.scale.set(1, h * 0.88, 1);
+  dummy.updateMatrix();
+  stripInst.setMatrixAt(i, dummy.matrix);
+
+  const cHex = (i % 5 === 0) ? 0xff6b35 : (i % 3 === 0 ? 0x22d3ee : 0x10b981);
+  towerColor.setHex(cHex).multiplyScalar(2.3);
+  stripInst.setColorAt(i, towerColor);
+}
+towerInst.instanceMatrix.needsUpdate = true;
+stripInst.instanceMatrix.needsUpdate = true;
+if (stripInst.instanceColor) stripInst.instanceColor.needsUpdate = true;
+cityGroup.add(towerInst);
+cityGroup.add(stripInst);
+
+// ---------------- [1] INSTANCED FLOATING RESUME / OFFER SLABS ----------------
+const docCount = 56;
+const docGeo = new THREE.BoxGeometry(0.95, 1.32, 0.04);
+const docMat = new THREE.MeshPhysicalMaterial({
+  color: 0xdbeafe,
+  metalness: 0.25,
+  roughness: 0.2,
+  clearcoat: 0.9,
+  transparent: true,
+  opacity: 0.52,
+  emissive: new THREE.Color(0x0ea5e9),
+  emissiveIntensity: 0.45
+});
+const docSwarm = new THREE.InstancedMesh(docGeo, docMat, docCount);
+const docSeeds = [];
+for (let i = 0; i < docCount; i++) {
+  docSeeds.push({
+    angle: rng() * Math.PI * 2,
+    radius: 3.4 + rng() * 6.5,
+    y: 1.0 + rng() * 9.5,
+    spd: 0.25 + rng() * 0.55,
+    fallSpd: 0.8 + rng() * 1.4,
+    phase: rng() * 6.28
+  });
+}
+scene.add(docSwarm);
+
+// ---------------- [12] VOLUMETRIC LIGHT SHAFTS (CUSTOM GLSL GOD-RAYS) ----------------
+const beamUniforms = {
+  uTime: { value: 0 },
+  uColor: { value: new THREE.Color(0x22d3ee) },
+  uOpacity: { value: 0.22 }
+};
+const beamMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  side: THREE.DoubleSide,
+  blending: THREE.AdditiveBlending,
+  uniforms: beamUniforms,
+  vertexShader: `
+    varying vec2 vUv;
+    varying vec3 vNormalW;
+    varying vec3 vViewDir;
+    void main() {
+      vUv = uv;
+      vec4 wp = modelMatrix * vec4(position, 1.0);
+      vNormalW = normalize(mat3(modelMatrix) * normal);
+      vViewDir = normalize(cameraPosition - wp.xyz);
+      gl_Position = projectionMatrix * viewMatrix * wp;
+    }
+  `,
+  fragmentShader: `
+    uniform float uTime;
+    uniform vec3 uColor;
+    uniform float uOpacity;
+    varying vec2 vUv;
+    varying vec3 vNormalW;
+    varying vec3 vViewDir;
+    void main() {
+      float fresnel = pow(max(0.0001, abs(dot(normalize(vNormalW), normalize(vViewDir)))), 2.1);
+      float vFade = smoothstep(0.0, 0.25, vUv.y) * smoothstep(1.0, 0.08, vUv.y);
+      float dust = 0.72 + 0.28 * sin(vUv.y * 26.0 - uTime * 2.2 + vUv.x * 12.0);
+      float alpha = fresnel * vFade * dust * uOpacity;
+      gl_FragColor = vec4(uColor * 1.6, alpha);
+    }
+  `
+});
+
+const beamsGroup = new THREE.Group();
+const beamSpecs = [
+  { pos: [0, 7.5, -4.2], rot: [0.18, 0, 0], rTop: 0.8, rBot: 6.2, h: 16 },
+  { pos: [-5.2, 8.2, -5.8], rot: [0.12, 0, -0.34], rTop: 0.5, rBot: 4.5, h: 18 },
+  { pos: [5.2, 8.2, -5.8], rot: [0.12, 0, 0.34], rTop: 0.5, rBot: 4.5, h: 18 }
+];
+for (const bs of beamSpecs) {
+  const m = new THREE.Mesh(new THREE.CylinderGeometry(bs.rTop, bs.rBot, bs.h, 32, 1, true), beamMat);
+  m.position.set(...bs.pos);
+  m.rotation.set(...bs.rot);
+  beamsGroup.add(m);
+}
+scene.add(beamsGroup);
+
+// ---------------- [7] RAIN STREAKS (GPU VERTEX-WRAPPED RAIN) ----------------
+const RAIN_COUNT = 680;
+const rainPos = new Float32Array(RAIN_COUNT * 2 * 3);
+const rainSpeeds = new Float32Array(RAIN_COUNT * 2);
+const rainTail = new Float32Array(RAIN_COUNT * 2);
+const rainLen = new Float32Array(RAIN_COUNT * 2);
+for (let i = 0; i < RAIN_COUNT; i++) {
+  const x = (rng() - 0.5) * 24;
+  const y = rng() * 18;
+  const z = (rng() - 0.5) * 26;
+  const sp = 14 + rng() * 10;
+  const len = 0.65 + rng() * 0.7;
+  const base = i * 6;
+  rainPos[base] = x; rainPos[base + 1] = y; rainPos[base + 2] = z;
+  rainPos[base + 3] = x; rainPos[base + 4] = y; rainPos[base + 5] = z;
+  rainSpeeds[i * 2] = sp; rainSpeeds[i * 2 + 1] = sp;
+  rainTail[i * 2] = 0.0; rainTail[i * 2 + 1] = 1.0;
+  rainLen[i * 2] = len; rainLen[i * 2 + 1] = len;
+}
+const rainGeo = new THREE.BufferGeometry();
+rainGeo.setAttribute('position', new THREE.BufferAttribute(rainPos, 3));
+rainGeo.setAttribute('aSpeed', new THREE.BufferAttribute(rainSpeeds, 1));
+rainGeo.setAttribute('aTail', new THREE.BufferAttribute(rainTail, 1));
+rainGeo.setAttribute('aLen', new THREE.BufferAttribute(rainLen, 1));
+const rainUniforms = {
+  uTime: { value: 0 },
+  uRain: { value: 0.9 },
+  uColor: { value: new THREE.Color(0x9bd0ff) }
+};
+const rainMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: rainUniforms,
+  vertexShader: `
+    attribute float aSpeed;
+    attribute float aTail;
+    attribute float aLen;
+    uniform float uTime;
+    void main() {
+      vec3 p = position;
+      p.y = mod(p.y - uTime * aSpeed, 18.0) - aTail * aLen;
+      p.x = mod(p.x - uTime * aSpeed * 0.18 + 12.0, 24.0) - 12.0 - aTail * 0.14;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+    }
+  `,
+  fragmentShader: `
+    uniform float uRain;
+    uniform vec3 uColor;
+    void main() {
+      gl_FragColor = vec4(uColor, uRain * 0.42);
+    }
+  `
+});
+const rainMesh = new THREE.LineSegments(rainGeo, rainMat);
+scene.add(rainMesh);
+
+// ---------------- [9] GPU PARTICLES (720 STORY-DRIVEN EMBERS / ORBS / SHARDS) ----------------
+const PART_COUNT = 720;
+const pPositions = new Float32Array(PART_COUNT * 3);
+const pMeta = new Float32Array(PART_COUNT * 3);
+for (let i = 0; i < PART_COUNT; i++) {
+  pPositions[i * 3] = (rng() - 0.5) * 18;
+  pPositions[i * 3 + 1] = rng() * 14;
+  pPositions[i * 3 + 2] = (rng() - 0.5) * 20;
+  pMeta[i * 3] = rng() * 6.283;
+  pMeta[i * 3 + 1] = 0.6 + rng() * 1.8;
+  pMeta[i * 3 + 2] = 0.4 + rng() * 1.3;
+}
+const partGeo = new THREE.BufferGeometry();
+partGeo.setAttribute('position', new THREE.BufferAttribute(pPositions, 3));
+partGeo.setAttribute('aMeta', new THREE.BufferAttribute(pMeta, 3));
+const partUniforms = {
+  uTime: { value: 0 },
+  uColor: { value: new THREE.Color(0xfacc15) },
+  uMode: { value: 1.0 },
+  uOpacity: { value: 0.9 }
+};
+const partMat = new THREE.ShaderMaterial({
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending,
+  uniforms: partUniforms,
+  vertexShader: `
+    attribute vec3 aMeta;
+    uniform float uTime;
+    uniform float uMode;
+    varying float vAlpha;
+    void main() {
+      vec3 p = position;
+      float dir = mix(-1.0, 1.0, step(0.5, uMode));
+      p.y = mod(p.y + dir * uTime * aMeta.y * 1.6 + 14.0, 14.0);
+      float swirl = 0.5 + uMode * 0.45;
+      p.x += sin(uTime * 1.2 + aMeta.x) * swirl;
+      p.z += cos(uTime * 1.1 + aMeta.x) * swirl;
+      if (uMode > 1.5) {
+        p *= 1.0 + fract(uTime * 0.55) * 0.85;
+      }
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      gl_PointSize = clamp((38.0 * aMeta.z) / max(1.5, -mv.z), 2.5, 22.0);
+      vAlpha = smoothstep(0.0, 0.2, p.y / 14.0) * smoothstep(1.0, 0.72, p.y / 14.0);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: `
+    uniform vec3 uColor;
+    uniform float uOpacity;
+    varying float vAlpha;
+    void main() {
+      float d = length(gl_PointCoord - vec2(0.5));
+      float glow = pow(max(0.0001, 1.0 - d * 2.0), 2.2) * step(d, 0.5);
+      gl_FragColor = vec4(uColor * 1.8, glow * vAlpha * uOpacity);
+    }
+  `
+});
+const gpuParticles = new THREE.Points(partGeo, partMat);
+scene.add(gpuParticles);
+
+// ---------------- 7 DISTINCT HERO 3D SETPIECES ----------------
+const heroGroup = new THREE.Group();
+scene.add(heroGroup);
+
+const spStorm = new THREE.Group();
+const barrierMat = new THREE.MeshPhysicalMaterial({
+  color: 0x1a0b12, metalness: 0.78, roughness: 0.25, clearcoat: 0.85,
+  normalMap: metalMaps.normalTex, normalScale: new THREE.Vector2(0.9, 0.9)
+});
+const barrierLeft = new THREE.Mesh(new THREE.BoxGeometry(2.3, 4.6, 0.55), barrierMat);
+barrierLeft.position.set(-1.35, 2.5, 0); barrierLeft.rotation.z = 0.08; barrierLeft.castShadow = true;
+const barrierRight = new THREE.Mesh(new THREE.BoxGeometry(2.3, 4.6, 0.55), barrierMat);
+barrierRight.position.set(1.35, 2.5, 0); barrierRight.rotation.z = -0.08; barrierRight.castShadow = true;
+const laserCore = new THREE.Mesh(
+  new THREE.BoxGeometry(0.14, 5.8, 0.68),
+  new THREE.MeshBasicMaterial({ color: new THREE.Color(0xef4444).multiplyScalar(3.2), toneMapped: false })
+);
+laserCore.position.set(0, 2.7, 0.02);
+const rejectRing = new THREE.Mesh(
+  new THREE.TorusGeometry(2.8, 0.07, 16, 64),
+  new THREE.MeshBasicMaterial({ color: new THREE.Color(0xef4444).multiplyScalar(2.6), toneMapped: false })
+);
+rejectRing.position.set(0, 2.7, -0.35);
+spStorm.add(barrierLeft, barrierRight, laserCore, rejectRing);
+heroGroup.add(spStorm);
+
+const spCompare = new THREE.Group();
+const pedOld = new THREE.Mesh(
+  new THREE.BoxGeometry(1.7, 1.8, 1.7),
+  new THREE.MeshStandardMaterial({ color: 0x450a0a, metalness: 0.6, roughness: 0.3, emissive: 0xef4444, emissiveIntensity: 0.85 })
+);
+pedOld.position.set(-1.95, 0.9, 0); pedOld.castShadow = true;
+const pedNew = new THREE.Mesh(
+  new THREE.BoxGeometry(1.7, 6.2, 1.7),
+  new THREE.MeshStandardMaterial({ color: 0x052e22, metalness: 0.72, roughness: 0.22, emissive: 0x10b981, emissiveIntensity: 1.0 })
+);
+pedNew.position.set(1.95, 3.1, 0); pedNew.castShadow = true;
+const capNew = new THREE.Mesh(
+  new THREE.BoxGeometry(1.88, 0.16, 1.88),
+  new THREE.MeshBasicMaterial({ color: new THREE.Color(0xfacc15).multiplyScalar(2.8), toneMapped: false })
+);
+capNew.position.set(1.95, 6.26, 0);
+const capOld = new THREE.Mesh(
+  new THREE.BoxGeometry(1.85, 0.12, 1.85),
+  new THREE.MeshBasicMaterial({ color: new THREE.Color(0xef4444).multiplyScalar(2.5), toneMapped: false })
+);
+capOld.position.set(-1.95, 1.85, 0);
+spCompare.add(pedOld, pedNew, capNew, capOld);
+heroGroup.add(spCompare);
+
+const spVault = new THREE.Group();
+const outerRing = new THREE.Mesh(
+  new THREE.TorusGeometry(3.2, 0.22, 24, 72),
+  new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.92, roughness: 0.18, normalMap: metalMaps.normalTex })
+);
+const midGlowRing = new THREE.Mesh(
+  new THREE.TorusGeometry(2.62, 0.085, 16, 72),
+  new THREE.MeshBasicMaterial({ color: new THREE.Color(0xfacc15).multiplyScalar(2.8), toneMapped: false })
+);
+const innerRing = new THREE.Mesh(
+  new THREE.TorusGeometry(1.95, 0.14, 18, 60),
+  new THREE.MeshStandardMaterial({ color: 0x0f172a, metalness: 0.9, roughness: 0.2, emissive: 0x10b981, emissiveIntensity: 0.9 })
+);
+const coreOrb = new THREE.Mesh(
+  new THREE.IcosahedronGeometry(0.95, 2),
+  new THREE.MeshPhysicalMaterial({ color: 0xfff8dc, roughness: 0.08, metalness: 0.35, clearcoat: 1.0, emissive: 0xf59e0b, emissiveIntensity: 1.9, toneMapped: false })
+);
+spVault.position.set(0, 3.3, -1.0);
+spVault.add(outerRing, midGlowRing, innerRing, coreOrb);
+heroGroup.add(spVault);
+
+const spClimb = new THREE.Group();
+const climbSteps = [];
+for (let i = 0; i < 8; i++) {
+  const stepMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(3.6 - i * 0.12, 0.28, 1.3),
+    new THREE.MeshStandardMaterial({ color: 0x111827, metalness: 0.8, roughness: 0.25, emissive: i === 7 ? 0xfacc15 : 0x10b981, emissiveIntensity: i === 7 ? 1.5 : 0.45 })
+  );
+  stepMesh.position.set(0, 0.3 + i * 0.65, 5.2 - i * 1.9);
+  stepMesh.castShadow = true; stepMesh.receive
