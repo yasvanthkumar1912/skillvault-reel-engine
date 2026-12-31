@@ -73,17 +73,18 @@ jobs:
         run: |
           if [ -f output/render_report.json ]; then cat output/render_report.json; fi
 
-      - name: Commit & Push output/reel.mp4, cover.jpg & render_report.json
+      -- name: Commit & Push output/reel.mp4, cover.jpg & render_report.json
         run: |
           git config user.name "skillvault-bot"
           git config user.email "bot@skillvault.india"
-          git add output/reel.mp4 output/cover.jpg output/render_report.json
+          git add -f output/reel.mp4 output/cover.jpg output/render_report.json
           if git diff --cached --quiet; then
             echo "No changes to commit."
           else
             git commit -m "chore: render 3D reel [skip ci]"
-            git pull --rebase origin main
-            git push origin main
+            git fetch origin main
+            git pull --rebase --autostash -X ours origin main || true
+            git push origin HEAD:main
           fi
 
       - name: Upload Render Artifacts (backup download)
