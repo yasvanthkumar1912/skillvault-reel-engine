@@ -18,7 +18,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 8
 
     steps:
       - name: Checkout repository
@@ -32,40 +32,21 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Setup Node.js 20
-        uses: actions/setup-node@v4
-        with:
-          node-version: "20"
-
-      - name: Cache Playwright Chromium browser
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-chromium-${{ runner.os }}-v1
-
-      - name: Install FFmpeg, Python, Playwright Chromium & Three.js r170
+      - name: Install FFmpeg & Python dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
           pip install --quiet --upgrade pip
-          pip install --quiet edge-tts pillow playwright
-          npm install --no-save --silent three@0.170.0
-          playwright install chromium
-          playwright install-deps chromium
+          pip install --quiet edge-tts pillow
 
-      - name: Render 3D Cinema Reel & Dynamic Cover
+      - name: Render Clean Editorial Reel & Cover
         env:
           REEL_PAYLOAD: ${{ github.event.inputs.reel_payload }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TTS_ENGINE: "auto"
-          GEMINI_TTS_MODEL: "gemini-3.8-flash-tts"
-          GEMINI_TTS_VOICE: "Puck"
-          GEMINI_TTS_LANG: "en-IN"
-          GL_WIDTH: "720"
-          GL_HEIGHT: "1280"
+          TTS_ENGINE: "edge"
           REEL_FPS: "24"
         run: |
-          python render_reel_3d.py
+          python render_reel_clean.py
 
       - name: Print Render Report
         if: always()
@@ -80,7 +61,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit."
           else
-            git commit -m "chore: render 3D reel [skip ci]"
+            git commit -m "chore: render clean UI reel [skip ci]"
             git fetch origin main
             git pull --rebase --autostash -X ours origin main || true
             git push origin HEAD:main
