@@ -5,7 +5,6 @@ import inspect
 import json
 import math
 import os
-import random
 import re
 import struct
 import subprocess
@@ -19,9 +18,9 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 W, H = 1080, 1920
 FPS = int(os.environ.get("REEL_FPS", "24"))
 SR = 24000
-CAP_Y = 1485
-WM_Y_VIDEO = 1695
-WM_Y_COVER = 1615
+CAP_Y = 1525
+WM_Y_VIDEO = 1735
+WM_Y_COVER = 1655
 
 BG_DARK = "#0A101D"
 BG_CREAM = "#F4F1EA"
@@ -143,11 +142,6 @@ def ease_out_cubic(u):
     return 1.0 - (1.0 - u) ** 3
 
 
-def ease_in_out_sine(u):
-    u = max(0.0, min(1.0, u))
-    return 0.5 - 0.5 * math.cos(math.pi * u)
-
-
 def wrap_px(draw, text, font, max_w, max_lines=3):
     text = clean_en(text)
     if not text:
@@ -194,14 +188,14 @@ def clean_goal_label(goal_raw):
     return g[:24]
 
 
-# ---------------- EMOTION MODULATION (ONE VOICE, VARIED DELIVERY) ----------------
+# ---------------- EMOTION MODULATION (ONE VOICE, COHESIVE DELIVERY) ----------------
 
 DELIVERY_PRESETS = {
-    "tense": {"rate": "+14%", "pitch": "-2Hz", "pause_ms": 140},
-    "curious": {"rate": "+9%", "pitch": "+2Hz", "pause_ms": 170},
-    "matter_of_fact": {"rate": "+6%", "pitch": "+0Hz", "pause_ms": 160},
-    "relieved": {"rate": "+4%", "pitch": "+1Hz", "pause_ms": 200},
-    "direct": {"rate": "+10%", "pitch": "-1Hz", "pause_ms": 120},
+    "tense": {"rate": "+15%", "pitch": "-3Hz", "pause_ms": 95},
+    "curious": {"rate": "+10%", "pitch": "+2Hz", "pause_ms": 115},
+    "matter_of_fact": {"rate": "+7%", "pitch": "+0Hz", "pause_ms": 110},
+    "relieved": {"rate": "+5%", "pitch": "+1Hz", "pause_ms": 130},
+    "direct": {"rate": "+11%", "pitch": "-1Hz", "pause_ms": 85},
 }
 
 
@@ -221,8 +215,6 @@ def infer_delivery(beat, idx, total_beats):
     return "curious"
 
 
-# ---------------- CARD STYLE ROUTER ----------------
-
 def pick_card_style(beat, idx, total_beats, template_id, diff_card, steps):
     ctype = str(beat.get("cardType") or beat.get("visual_tag") or "").lower().strip()
     role = str(beat.get("role") or "").upper().strip()
@@ -241,6 +233,13 @@ def pick_card_style(beat, idx, total_beats, template_id, diff_card, steps):
     if idx == 0 or role == "HOOK":
         return "hook_editorial"
     return "insight_card"
+
+
+def card_theme_polarity(style, is_cta):
+    # Strict polarity lock: dark cards always use WHITE/amber text; light cards always use INK/muted slate.
+    if is_cta or style in ("hook_editorial", "compare_bars", "cta_card"):
+        return True
+    return False
 
 
 def normalize_beat(raw_b, idx, total_beats, diff_card, template_id, steps):
@@ -277,7 +276,7 @@ def validate_payload(data, beats):
         raise ValueError("Zero speakable narration found in REEL_PAYLOAD.")
 
 
-# ---------------- AUDIO: ONE VOICE + EMOTIONAL SEGMENT MODULATION ----------------
+# ---------------- AUDIO: ONE VOICE + CROSSFADE + DUCKED BED ----------------
 
 def read_wav_samples(wav_path):
     with wave.open(wav_path, "rb") as wf:
@@ -344,12 +343,12 @@ def build_soft_bed():
 
 
 def synth_soft_pop():
-    n = int(SR * 0.09)
+    n = int(SR * 0.08)
     out = []
     for i in range(n):
         t = i / float(SR)
-        env = math.sin(math.pi * (t / 0.09)) ** 1.5
-        out.append(math.sin(2 * math.pi * (420 + 180 * (t / 0.09)) * t) * env * 0.06)
+        env = math.sin(math.pi * (t / 0.08)) ** 1.6
+        out.append(math.sin(2 * math.pi * (410 + 160 * (t / 0.08)) * t) * env * 0.045)
     return out
 
 
@@ -385,11 +384,26 @@ def chunk_punchy(w_timings, max_words=3):
     return chunks
 
 
+def apply_edge_fade(samples, fade_ms=22):
+    n = len(samples)
+    fn = min(n // 2, int(SR * (fade_ms / 1000.0)))
+    if fn <= 0:
+        return samples
+    out = list(samples)
+    for i in range(fn):
+        g = i / float(fn)
+        out[i] = int(out[i] * g)
+        out[n - 1 - i] = int(out[n - 1 - i] * g)
+    return out
+
+
 async def build_modulated_audio(beats, fallback_script, voice):
+    tts_mode = os.environ.get("TTS_MODE", "modulated").strip().lower()
     segments_samples = []
     timeline = []
     cur_s = 0.0
     pop = synth_soft_pop()
+    prev_delivery = None
 
     for idx, beat in enumerate(beats):
         txt = clean_tts(beat.get("ttsText") or beat.get("narration") or "")
@@ -400,13 +414,17 @@ async def build_modulated_audio(beats, fallback_script, voice):
         if txt[-1] not in ".?!\"')":
             txt += "."
 
-        delivery = beat.get("delivery", "matter_of_fact")
+        delivery = "matter_of_fact" if tts_mode == "continuous" else beat.get("delivery", "matter_of_fact")
+        if tts_mode == "modulated" and prev_delivery is not None and delivery == prev_delivery and idx > 0:
+            delivery = "matter_of_fact"
+        prev_delivery = delivery
+
         preset = DELIVERY_PRESETS.get(delivery, DELIVERY_PRESETS["matter_of_fact"])
         mp3_i = f"seg_{idx}.mp3"
         wav_i = f"seg_{idx}.wav"
         bounds = await synth_segment_edge(txt, voice, delivery, mp3_i)
         subprocess.run(["ffmpeg", "-y", "-i", mp3_i, "-ar", str(SR), "-ac", "1", wav_i], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        samp = read_wav_samples(wav_i)
+        samp = apply_edge_fade(read_wav_samples(wav_i), fade_ms=24)
         dur_i = len(samp) / float(SR)
 
         wb = [(cur_s + b[1], cur_s + b[2], b[3]) for b in bounds if b[0] == "WordBoundary"]
@@ -421,7 +439,7 @@ async def build_modulated_audio(beats, fallback_script, voice):
         })
 
         segments_samples.extend(samp)
-        pause_n = int(SR * (preset["pause_ms"] / 1000.0)) if idx < len(beats) - 1 else int(SR * 0.35)
+        pause_n = int(SR * (preset["pause_ms"] / 1000.0)) if idx < len(beats) - 1 else int(SR * 0.30)
         segments_samples.extend([0] * pause_n)
         cur_s += dur_i + (pause_n / float(SR))
 
@@ -429,8 +447,16 @@ async def build_modulated_audio(beats, fallback_script, voice):
     total_sec = total_n / float(SR)
     bed = build_soft_bed()
     mixed = [0.0] * total_n
-    for k in range(total_n):
-        mixed[k] = segments_samples[k] + bed[k % len(bed)] * 0.10 * 32767.0
+    duck_env = 0.0
+    block = 240
+    for i in range(0, total_n, block):
+        end = min(total_n, i + block)
+        vc = segments_samples[i:end]
+        rms = math.sqrt(sum(s * s for s in vc) / max(1, len(vc))) / 32767.0
+        duck_env = duck_env * 0.86 + rms * 0.14
+        bed_gain = 0.11 if duck_env < 0.02 else 0.065
+        for k in range(i, end):
+            mixed[k] = segments_samples[k] + bed[k % len(bed)] * bed_gain * 32767.0
 
     for seg in timeline[1:]:
         pos0 = int(seg["start_s"] * SR)
@@ -443,27 +469,21 @@ async def build_modulated_audio(beats, fallback_script, voice):
     af = "highpass=f=85,acompressor=threshold=-18dB:ratio=2.5:attack=12:release=140:makeup=1.5,loudnorm=I=-14:TP=-1.5:LRA=9"
     subprocess.run(["ffmpeg", "-y", "-i", raw_wav, "-af", af, "-ar", str(SR), "-ac", "1", master_wav], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     final_sec = len(read_wav_samples(master_wav)) / float(SR)
-    return master_wav, final_sec, timeline, f"edge-tts:{voice}(modulated)"
+    return master_wav, final_sec, timeline, f"edge-tts:{voice}({tts_mode})"
 
 
-# ---------------- 3D PERSPECTIVE WARP (HOMOGRAPHY, ZERO EDGE CLIPPING) ----------------
+# ---------------- 3D PERSPECTIVE WARP (SAFE FRAMING) ----------------
 
 def solve_homography(src_pts, dst_pts):
-    # Solve 8x8 linear system for perspective transform mapping dst -> src (PIL Image.PERSPECTIVE)
-    a = []
-    b = []
+    a, b = [], []
     for (sx, sy), (dx, dy) in zip(src_pts, dst_pts):
         a.append([dx, dy, 1, 0, 0, 0, -sx * dx, -sx * dy])
         b.append(sx)
         a.append([0, 0, 0, dx, dy, 1, -sy * dx, -sy * dy])
         b.append(sy)
-
     n = 8
     for i in range(n):
-        piv = i
-        for r in range(i + 1, n):
-            if abs(a[r][i]) > abs(a[piv][i]):
-                piv = r
+        piv = max(range(i, n), key=lambda r: abs(a[r][i]))
         a[i], a[piv] = a[piv], a[i]
         b[i], b[piv] = b[piv], b[i]
         div = a[i][i] if abs(a[i][i]) > 1e-9 else 1e-9
@@ -479,54 +499,60 @@ def solve_homography(src_pts, dst_pts):
     return b
 
 
-def warp_card_3d(card_rgba, yaw_deg, pitch_deg, zoom_factor, y_offset=0):
+def warp_card_3d(card_rgba, yaw_deg, pitch_deg, zoom_factor, y_center=H * 0.41):
     cw, ch = card_rgba.size
-    # Compute clamped 3D corner offsets inside safe canvas
-    yaw = math.radians(max(-11.0, min(11.0, yaw_deg)))
-    pitch = math.radians(max(-7.0, min(7.0, pitch_deg)))
-    dx_tilt = math.sin(yaw) * cw * 0.085
-    dy_tilt = math.sin(pitch) * ch * 0.055
+    yaw = math.radians(max(-8.0, min(8.0, yaw_deg)))
+    pitch = math.radians(max(-5.0, min(5.0, pitch_deg)))
+    dx_tilt = math.sin(yaw) * cw * 0.065
+    dy_tilt = math.sin(pitch) * ch * 0.045
 
-    # Scale around center
     nw = cw * zoom_factor
     nh = ch * zoom_factor
-    cx, cy = W * 0.5, H * 0.44 + y_offset
-
-    # Destination corners on canvas (safe-clamped)
+    cx = W * 0.5
     dst = [
-        (cx - nw * 0.5 + dx_tilt, cy - nh * 0.5 + dy_tilt),
-        (cx + nw * 0.5 + dx_tilt, cy - nh * 0.5 - dy_tilt),
-        (cx + nw * 0.5 - dx_tilt, cy + nh * 0.5 - dy_tilt),
-        (cx - nw * 0.5 - dx_tilt, cy + nh * 0.5 + dy_tilt),
+        (cx - nw * 0.5 + dx_tilt, y_center - nh * 0.5 + dy_tilt),
+        (cx + nw * 0.5 + dx_tilt, y_center - nh * 0.5 - dy_tilt),
+        (cx + nw * 0.5 - dx_tilt, y_center + nh * 0.5 - dy_tilt),
+        (cx - nw * 0.5 - dx_tilt, y_center + nh * 0.5 + dy_tilt),
     ]
     src = [(0, 0), (cw, 0), (cw, ch), (0, ch)]
     coeffs = solve_homography(src, dst)
 
     warped = card_rgba.transform((W, H), Image.Transform.PERSPECTIVE, coeffs, resample=Image.Resampling.BICUBIC)
-    # Soft drop shadow behind card
     alpha = warped.split()[3]
     shadow = Image.new("RGBA", (W, H), (2, 6, 15, 0))
-    sh_alpha = alpha.filter(ImageFilter.GaussianBlur(26))
-    shadow.putalpha(sh_alpha.point(lambda p: int(p * 0.52)))
+    sh_alpha = alpha.filter(ImageFilter.GaussianBlur(24))
+    shadow.putalpha(sh_alpha.point(lambda p: int(p * 0.45)))
     shadow_shifted = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    shadow_shifted.alpha_composite(shadow, (0, 18))
+    shadow_shifted.alpha_composite(shadow, (0, 16))
     out = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     out.alpha_composite(shadow_shifted)
     out.alpha_composite(warped)
     return out
 
 
-# ---------------- CARD BUILDERS (CLEAN, HIGH-CONTRAST) ----------------
+# ---------------- DEPTH BACKGROUND & POLARITY-LOCKED CARDS ----------------
 
 def draw_background(d, dark_mode=True, accent_hex=ACCENT_BLUE, t_sec=0.0):
-    bg = parse_hex(BG_DARK if dark_mode else BG_CREAM, 255)
-    d.rectangle([0, 0, W, H], fill=bg)
-    dot_c = (255, 255, 255, 12) if dark_mode else (15, 23, 42, 13)
-    shift_y = int((t_sec * 16) % 64)
-    for y in range(-64 + shift_y, H + 64, 64):
-        for x in range(44, W, 64):
-            d.ellipse([x - 2, y - 2, x + 2, y + 2], fill=dot_c)
-    d.rectangle([0, 0, W, 10], fill=parse_hex(accent_hex, 255))
+    base_hex = BG_DARK if dark_mode else BG_CREAM
+    br, bg, bb, _ = parse_hex(base_hex, 255)
+    ar, ag, ab, _ = parse_hex(accent_hex, 255)
+    for y in range(0, H, 16):
+        u = y / float(H)
+        mix = 0.08 * (1.0 - abs(u - 0.35) * 1.4) if dark_mode else 0.05 * (1.0 - u)
+        mix = max(0.0, min(0.10, mix))
+        r = int(br * (1 - mix) + ar * mix)
+        g = int(bg * (1 - mix) + ag * mix)
+        b = int(bb * (1 - mix) + ab * mix)
+        d.rectangle([0, y, W, y + 16], fill=(r, g, b, 255))
+
+    # Parallax ambient shapes (subtle depth, zero neon/rain)
+    px = int(math.sin(t_sec * 0.45) * 28)
+    py = int(math.cos(t_sec * 0.35) * 24)
+    shape_c = (ar, ag, ab, 18 if dark_mode else 14)
+    d.ellipse([720 + px, 220 + py, 1120 + px, 620 + py], fill=shape_c)
+    d.ellipse([-210 - px, 1160 - py, 190 - px, 1560 - py], fill=shape_c)
+    d.rectangle([0, 0, W, 10], fill=(ar, ag, ab, 255))
 
 
 def draw_top_hud(d, day_num, series_label, progress_pct, dark_mode=True, accent_hex=ACCENT_BLUE):
@@ -542,122 +568,142 @@ def draw_top_hud(d, day_num, series_label, progress_pct, dark_mode=True, accent_
     d.text((W - 84, 103), clean_goal_label(series_label), font=load_font(21, True), fill=sub_fg, anchor="rm")
 
 
-def build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_hook, product_title, dark_mode, accent_hex):
-    cw, ch = 920, 880
+def build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_hook, product_title, dark_mode, accent_hex, local_t):
+    cw, ch = 920, 790
     card = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     d = ImageDraw.Draw(card)
     style = beat.get("cardStyle", "insight_card")
     is_cta = (style == "cta_card") or (bi == total_beats - 1)
 
-    surf = parse_hex(SURFACE_DARK if dark_mode else SURFACE_LIGHT, 252)
-    border = (255, 255, 255, 30) if dark_mode else (15, 23, 42, 26)
+    surf = parse_hex(SURFACE_DARK if dark_mode else SURFACE_LIGHT, 254)
+    border = (255, 255, 255, 34) if dark_mode else (15, 23, 42, 28)
+    fg = WHITE if dark_mode else INK
     muted = MUTED_DARK if dark_mode else MUTED_LIGHT
 
-    d.rounded_rectangle([0, 0, cw, ch], radius=40, fill=surf, outline=parse_hex(accent_hex, 200) if is_cta else border, width=3)
+    d.rounded_rectangle([0, 0, cw, ch], radius=38, fill=surf, outline=parse_hex(ACCENT_AMBER if is_cta else accent_hex, 210), width=3)
 
     if is_cta:
-        d.rounded_rectangle([48, 46, 360, 102], radius=28, fill=parse_hex(ACCENT_AMBER, 255))
-        d.text((204, 74), "FREE DM PLAYBOOK", font=load_font(23, True), fill=INK, anchor="mm")
+        d.rounded_rectangle([48, 44, 356, 98], radius=27, fill=parse_hex(ACCENT_AMBER, 255))
+        d.text((202, 71), "FREE DM PLAYBOOK", font=load_font(22, True), fill=INK, anchor="mm")
         f_pt, pt_l = fit_wrapped(d, product_title, cw - 110, (44, 38, 32), max_lines=2, bold=True)
-        py = 185
+        py = 172
         for ln in pt_l:
             d.text((cw // 2, py), ln, font=f_pt, fill=WHITE, anchor="mm")
-            py += 58
-        d.text((cw // 2, 365), "Comment this keyword below:", font=load_font(30, False), fill=muted, anchor="mm")
-        d.rounded_rectangle([110, 420, cw - 110, 585], radius=32, fill=parse_hex(ACCENT_AMBER, 255))
-        d.text((cw // 2, 502), keyword, font=load_font(72, True), fill=INK, anchor="mm")
-        d.text((cw // 2, 680), "Playbook link drops straight into your DM", font=load_font(28, False), fill="#FDE68A", anchor="mm")
+            py += 56
+        d.text((cw // 2, 336), "Comment this keyword below:", font=load_font(29, False), fill=muted, anchor="mm")
+        d.rounded_rectangle([110, 392, cw - 110, 548], radius=30, fill=parse_hex(ACCENT_AMBER, 255))
+        d.text((cw // 2, 470), keyword, font=load_font(68, True), fill=INK, anchor="mm")
+        d.text((cw // 2, 645), "Playbook link drops straight into your DM", font=load_font(27, False), fill="#FDE68A", anchor="mm")
+
     elif style == "diff_card":
         badge = strip_noise(diff_card.get("top_badge", "")) or "BEFORE \u2192 AFTER"
-        d.rounded_rectangle([44, 36, cw - 44, 96], radius=30, fill=INK)
-        d.text((cw // 2, 66), badge, font=load_font(25, True), fill=WHITE, anchor="mm")
+        d.rounded_rectangle([44, 32, cw - 44, 88], radius=28, fill=INK)
+        d.text((cw // 2, 60), badge, font=load_font(24, True), fill=WHITE, anchor="mm")
 
         b_txt = strip_noise(diff_card.get("before_text", "")) or beat.get("leftPill", "")
         a_txt = strip_noise(diff_card.get("after_text", "")) or beat.get("rightPill", "")
-        d.rounded_rectangle([44, 136, cw - 44, 425], radius=28, fill=(254, 242, 242, 255), outline=parse_hex(ACCENT_RED, 220), width=3)
-        d.text((78, 178), "BEFORE", font=load_font(22, True), fill=ACCENT_RED, anchor="lm")
-        fb, bl = fit_wrapped(d, b_txt, cw - 150, (42, 36, 32), max_lines=3, bold=True)
-        by = 252
+        strike_p = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.25) / 0.45))) if bi == 0 else 1.0
+        after_p = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.55) / 0.45))) if bi == 0 else 1.0
+
+        d.rounded_rectangle([44, 120, cw - 44, 378], radius=26, fill=(254, 242, 242, 255), outline=parse_hex(ACCENT_RED, 220), width=3)
+        d.text((78, 158), "BEFORE", font=load_font(21, True), fill=ACCENT_RED, anchor="lm")
+        fb, bl = fit_wrapped(d, b_txt, cw - 150, (40, 34, 30), max_lines=3, bold=True)
+        by = 226
         for ln in bl:
             d.text((78, by), ln, font=fb, fill=INK, anchor="lm")
-            if bi >= 1:
-                lw = d.textlength(ln, font=fb)
+            if strike_p > 0:
+                lw = d.textlength(ln, font=fb) * strike_p
                 d.line([(78, by + 2), (78 + lw, by + 2)], fill=ACCENT_RED, width=5)
-            by += 54
+            by += 50
 
-        d.rounded_rectangle([44, 462, cw - 44, 830], radius=28, fill=(240, 253, 244, 255), outline=parse_hex(ACCENT_GREEN, 235), width=3)
-        d.text((78, 506), "AFTER", font=load_font(22, True), fill=ACCENT_GREEN, anchor="lm")
-        fa, al = fit_wrapped(d, a_txt, cw - 150, (44, 38, 32), max_lines=3, bold=True)
-        ay = 582
+        ay_shift = int((1.0 - after_p) * 32)
+        d.rounded_rectangle([44, 412 + ay_shift, cw - 44, 742 + ay_shift], radius=26, fill=(240, 253, 244, 255), outline=parse_hex(ACCENT_GREEN, 235), width=3)
+        d.text((78, 452 + ay_shift), "AFTER", font=load_font(21, True), fill=ACCENT_GREEN, anchor="lm")
+        fa, al = fit_wrapped(d, a_txt, cw - 150, (42, 36, 32), max_lines=3, bold=True)
+        ay = 524 + ay_shift
         for ln in al:
             d.text((78, ay), ln, font=fa, fill=INK, anchor="lm")
-            ay += 56
-    elif style == "chat_card":
-        d.text((54, 46), "RECRUITER / HR THREAD", font=load_font(23, True), fill=muted, anchor="lm")
-        d.line([(48, 92), (cw - 48, 92)], fill=(148, 163, 184, 70), width=2)
-        m1 = strip_noise(beat.get("leftPill", "")) or "Sharing my profile & notice details."
-        d.rounded_rectangle([54, 136, cw - 130, 325], radius=28, fill=(226, 232, 240, 255))
-        f1, l1 = fit_wrapped(d, m1, cw - 240, (34, 30), max_lines=3, bold=False)
-        for i, ln in enumerate(l1):
-            d.text((88, 192 + i * 44), ln, font=f1, fill=INK, anchor="lm")
+            ay += 54
 
+    elif style == "chat_card":
+        d.text((54, 42), "RECRUITER / HR THREAD", font=load_font(22, True), fill=muted, anchor="lm")
+        d.line([(48, 86), (cw - 48, 86)], fill=(15, 23, 42, 32), width=2)
+        m1 = strip_noise(beat.get("leftPill", "")) or "Sharing my profile & notice details."
+        d.rounded_rectangle([54, 122, cw - 130, 290], radius=26, fill=(226, 232, 240, 255))
+        f1, l1 = fit_wrapped(d, m1, cw - 240, (32, 28), max_lines=3, bold=False)
+        for i, ln in enumerate(l1):
+            d.text((86, 174 + i * 42), ln, font=f1, fill=INK, anchor="lm")
+
+        p2 = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.35) / 0.35)))
+        s2 = int((1.0 - p2) * 28)
+        d.rounded_rectangle([130, 326 + s2, cw - 54, 542 + s2], radius=26, fill=(254, 226, 226, 255))
+        d.text((164, 368 + s2), "STATUS", font=load_font(20, True), fill=ACCENT_RED, anchor="lm")
         m2 = strip_noise(beat.get("rightPill", "")) or "No reply for 14 days."
-        d.rounded_rectangle([130, 370, cw - 54, 610], radius=28, fill=(254, 226, 226, 255))
-        d.text((166, 416), "STATUS", font=load_font(21, True), fill=ACCENT_RED, anchor="lm")
-        f2, l2 = fit_wrapped(d, m2, cw - 240, (38, 32), max_lines=3, bold=True)
+        f2, l2 = fit_wrapped(d, m2, cw - 240, (36, 30), max_lines=3, bold=True)
         for i, ln in enumerate(l2):
-            d.text((166, 476 + i * 48), ln, font=f2, fill=INK, anchor="lm")
+            d.text((164, 424 + s2 + i * 46), ln, font=f2, fill=INK, anchor="lm")
 
         note = strip_noise(beat.get("bigStat", ""))
         if note:
-            d.rounded_rectangle([54, 675, cw - 54, 815], radius=24, fill=(15, 23, 42, 255))
-            fn, nl = fit_wrapped(d, note, cw - 150, (34, 28), max_lines=2, bold=True)
+            p3 = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.70) / 0.35)))
+            s3 = int((1.0 - p3) * 22)
+            d.rounded_rectangle([54, 594 + s3, cw - 54, 738 + s3], radius=24, fill=(15, 23, 42, 255))
+            fn, nl = fit_wrapped(d, note, cw - 150, (32, 28), max_lines=2, bold=True)
             for i, ln in enumerate(nl):
-                d.text((cw // 2, 725 + i * 46), ln, font=fn, fill="#FDE68A", anchor="mm")
+                d.text((cw // 2, 644 + s3 + i * 44), ln, font=fn, fill="#FDE68A", anchor="mm")
+
     elif style == "compare_bars":
-        d.text((54, 54), "SIGNAL VS NOISE", font=load_font(23, True), fill="#5EEAD4", anchor="lm")
+        d.text((54, 48), "SIGNAL VS NOISE", font=load_font(22, True), fill="#5EEAD4", anchor="lm")
         title = strip_noise(beat.get("bigStat", "")) or "What actually gets callbacks"
-        ft, tl = fit_wrapped(d, title, cw - 108, (48, 42), max_lines=2, bold=True)
+        ft, tl = fit_wrapped(d, title, cw - 108, (46, 40), max_lines=2, bold=True)
         for i, ln in enumerate(tl):
-            d.text((54, 122 + i * 58), ln, font=ft, fill=WHITE, anchor="lm")
+            d.text((54, 110 + i * 54), ln, font=ft, fill=fg, anchor="lm")
 
-        d.rounded_rectangle([54, 280, cw - 54, 480], radius=26, fill=(255, 255, 255, 14))
-        d.text((88, 328), strip_noise(beat.get("leftPill", "")) or "Generic mass applies", font=load_font(28, True), fill=MUTED_DARK, anchor="lm")
-        d.rounded_rectangle([88, 382, cw - 88, 424], radius=20, fill=(255, 255, 255, 25))
-        d.rounded_rectangle([88, 382, 88 + int((cw - 176) * 0.24), 424], radius=20, fill=ACCENT_RED)
+        pa = ease_out_cubic(local_t / 0.55)
+        pb = ease_out_cubic(max(0.0, (local_t - 0.18) / 0.55))
+        d.rounded_rectangle([54, 255, cw - 54, 442], radius=24, fill=(255, 255, 255, 14))
+        d.text((88, 300), strip_noise(beat.get("leftPill", "")) or "Generic mass applies", font=load_font(27, True), fill=MUTED_DARK, anchor="lm")
+        d.rounded_rectangle([88, 352, cw - 88, 394], radius=20, fill=(255, 255, 255, 24))
+        wa = int((cw - 176) * 0.24 * pa)
+        if wa > 10:
+            d.rounded_rectangle([88, 352, 88 + wa, 394], radius=20, fill=ACCENT_RED)
 
-        d.rounded_rectangle([54, 520, cw - 54, 795], radius=26, fill=(255, 255, 255, 18), outline=parse_hex(ACCENT_TEAL, 200), width=2)
-        d.text((88, 574), strip_noise(beat.get("rightPill", "")) or "Targeted outreach + proof", font=load_font(28, True), fill=WHITE, anchor="lm")
-        d.rounded_rectangle([88, 636, cw - 88, 680], radius=22, fill=(255, 255, 255, 25))
-        d.rounded_rectangle([88, 636, 88 + int((cw - 176) * 0.86), 680], radius=22, fill=ACCENT_TEAL)
-        d.text((88, 742), "Higher shortlist conversion", font=load_font(24, True), fill="#5EEAD4", anchor="lm")
+        d.rounded_rectangle([54, 482, cw - 54, 735], radius=24, fill=(255, 255, 255, 18), outline=parse_hex(ACCENT_TEAL, 200), width=2)
+        d.text((88, 532), strip_noise(beat.get("rightPill", "")) or "Targeted outreach + proof", font=load_font(27, True), fill=WHITE, anchor="lm")
+        d.rounded_rectangle([88, 592, cw - 88, 636], radius=22, fill=(255, 255, 255, 24))
+        wb = int((cw - 176) * 0.86 * pb)
+        if wb > 10:
+            d.rounded_rectangle([88, 592, 88 + wb, 636], radius=22, fill=ACCENT_TEAL)
+        d.text((88, 686), "Higher shortlist conversion", font=load_font(23, True), fill="#5EEAD4", anchor="lm")
+
     elif style == "steps_card" and steps:
         active_i = max(0, min(len(steps) - 1, bi - 1 if bi > 0 else 0))
-        d.text((54, 48), f"STEP {active_i + 1} OF {len(steps)}", font=load_font(23, True), fill=ACCENT_BLUE, anchor="lm")
+        d.text((54, 42), f"STEP {active_i + 1} OF {len(steps)}", font=load_font(22, True), fill=ACCENT_BLUE, anchor="lm")
         for i, st in enumerate(steps[:5]):
-            y0 = 104 + i * 144
+            y0 = 92 + i * 132
             is_cur = (i == active_i)
-            d.rounded_rectangle([48, y0, cw - 48, y0 + 122], radius=24, fill=(37, 99, 235, 26) if is_cur else (241, 245, 249, 255), outline=parse_hex(ACCENT_BLUE, 230) if is_cur else (15, 23, 42, 24), width=3 if is_cur else 2)
-            d.ellipse([78, y0 + 33, 134, y0 + 89], fill=parse_hex(ACCENT_BLUE if is_cur else "#94A3B8", 255))
-            d.text((106, y0 + 61), str(i + 1), font=load_font(28, True), fill=WHITE, anchor="mm")
-            d.text((160, y0 + 42), strip_noise(st.get("title", "")), font=load_font(30, True), fill=INK, anchor="lm")
+            d.rounded_rectangle([48, y0, cw - 48, y0 + 114], radius=22, fill=(37, 99, 235, 26) if is_cur else (241, 245, 249, 255), outline=parse_hex(ACCENT_BLUE, 230) if is_cur else (15, 23, 42, 24), width=3 if is_cur else 2)
+            d.ellipse([76, y0 + 30, 130, y0 + 84], fill=parse_hex(ACCENT_BLUE if is_cur else "#94A3B8", 255))
+            d.text((103, y0 + 57), str(i + 1), font=load_font(26, True), fill=WHITE, anchor="mm")
+            d.text((154, y0 + 38), strip_noise(st.get("title", "")), font=load_font(29, True), fill=INK, anchor="lm")
             det = strip_noise(st.get("detail", ""))
             if det:
-                d.text((160, y0 + 85), det, font=load_font(23, False), fill=MUTED_LIGHT, anchor="lm")
+                d.text((154, y0 + 80), det, font=load_font(22, False), fill=MUTED_LIGHT, anchor="lm")
+
     else:
         tag = beat.get("cardBadge") or ("PROBLEM" if bi == 0 else "INSIGHT")
-        d.rounded_rectangle([54, 52, 310, 108], radius=28, fill=parse_hex(accent_hex, 255))
-        d.text((182, 80), tag, font=load_font(22, True), fill=WHITE, anchor="mm")
+        d.rounded_rectangle([54, 48, 316, 102], radius=27, fill=parse_hex(accent_hex, 255))
+        d.text((185, 75), tag, font=load_font(22, True), fill=WHITE, anchor="mm")
         main_txt = (strip_noise(text_hook) if bi == 0 else strip_noise(beat.get("bigStat", ""))) or strip_noise(beat.get("leftPill", ""))
-        fm, ml = fit_wrapped(d, main_txt, cw - 112, (68, 58, 50), max_lines=4, bold=True)
-        my = 240
+        fm, ml = fit_wrapped(d, main_txt, cw - 112, (64, 54, 46), max_lines=4, bold=True)
+        my = 225
         for i, ln in enumerate(ml):
-            d.text((54, my + i * 96), ln, font=fm, fill="#FDE68A" if i == len(ml) - 1 and len(ml) >= 2 else WHITE, anchor="lm")
+            d.text((54, my + i * 90), ln, font=fm, fill="#FDE68A" if i == len(ml) - 1 and len(ml) >= 2 else fg, anchor="lm")
         sub = strip_noise(beat.get("rightPill", ""))
         if sub:
-            fs, sl = fit_wrapped(d, sub, cw - 112, (32, 28), max_lines=2, bold=False)
+            fs, sl = fit_wrapped(d, sub, cw - 112, (31, 27), max_lines=2, bold=False)
             for i, ln in enumerate(sl):
-                d.text((54, 710 + i * 46), ln, font=fs, fill=muted, anchor="lm")
+                d.text((54, 650 + i * 44), ln, font=fs, fill=muted, anchor="lm")
 
     return card
 
@@ -667,25 +713,36 @@ def render_story_frame(seg, local_t, t_sec, day_num, series_label, keyword, prog
     bi = int(seg["beat_index"])
     style = beat.get("cardStyle", "insight_card")
     is_cta = (style == "cta_card") or (bi == total_beats - 1)
-    dark_mode = style in ("hook_editorial", "compare_bars", "cta_card")
+    dark_mode = card_theme_polarity(style, is_cta)
     accent_hex = ACCENT_AMBER if is_cta else (ACCENT_RED if style == "chat_card" else (ACCENT_TEAL if style == "compare_bars" else ACCENT_BLUE))
 
-    u = max(0.0, min(1.0, local_t / max(0.5, seg["dur_s"])))
-    # Smooth zoom-in on reveal, gentle zoom-out near end (clamped safe)
-    zoom = 0.96 + 0.08 * math.sin(math.pi * min(1.0, u * 0.85))
-    yaw = (1.0 - ease_out_cubic(min(1.0, local_t / 0.45))) * (9.0 if bi % 2 == 0 else -9.0) + math.sin(t_sec * 0.9) * 2.2
-    pitch = (1.0 - ease_out_cubic(min(1.0, local_t / 0.45))) * 4.5 + math.cos(t_sec * 0.7) * 1.4
+    dur = max(0.6, float(seg["dur_s"]))
+    u = max(0.0, min(1.0, local_t / dur))
+    entry = ease_out_cubic(min(1.0, local_t / 0.42))
+    exit_pull = ease_out_cubic(max(0.0, (u - 0.82) / 0.18))
+
+    if is_cta:
+        zoom = 0.98 + 0.04 * entry - 0.01 * exit_pull
+        yaw = (1.0 - entry) * -3.0
+        pitch = (1.0 - entry) * 1.5
+    elif style == "hook_editorial":
+        zoom = 0.92 + 0.11 * entry - 0.04 * exit_pull
+        yaw = (1.0 - entry) * 7.5
+        pitch = (1.0 - entry) * 3.5
+    else:
+        zoom = 0.95 + 0.07 * entry - 0.03 * exit_pull
+        yaw = (1.0 - entry) * (6.5 if bi % 2 == 0 else -6.5)
+        pitch = (1.0 - entry) * 3.0
 
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
     draw_background(d, dark_mode=dark_mode, accent_hex=accent_hex, t_sec=t_sec)
     draw_top_hud(d, day_num, series_label, progress_pct, dark_mode=dark_mode, accent_hex=accent_hex)
 
-    card_surf = build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_hook, product_title, dark_mode, accent_hex)
-    warped = warp_card_3d(card_surf, yaw_deg=yaw, pitch_deg=pitch, zoom_factor=zoom, y_offset=0)
+    card_surf = build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_hook, product_title, dark_mode, accent_hex, local_t)
+    warped = warp_card_3d(card_surf, yaw_deg=yaw, pitch_deg=pitch, zoom_factor=zoom, y_center=H * 0.41)
     canvas.alpha_composite(warped)
 
-    # Bottom 1-3 word synced captions
     chunks = seg.get("chunks") or []
     if chunks:
         active_ci = len(chunks) - 1
@@ -700,26 +757,26 @@ def render_story_frame(seg, local_t, t_sec, day_num, series_label, keyword, prog
                 local_wi = wi
         words = [strip_noise(it[2]) for it in active_ch if strip_noise(it[2])]
         if words:
-            d.rounded_rectangle([66, CAP_Y - 64, W - 66, CAP_Y + 64], radius=32, fill=(9, 13, 24, 232))
-            f_cap = load_font(52 if len(words) <= 2 else 44, True)
+            d.rounded_rectangle([66, CAP_Y - 62, W - 66, CAP_Y + 62], radius=31, fill=(9, 13, 24, 236))
+            f_cap = load_font(50 if len(words) <= 2 else 43, True)
             sp_w = d.textlength(" ", font=f_cap)
             widths = [d.textlength(w, font=f_cap) for w in words]
             tot_w = sum(widths) + sp_w * max(0, len(words) - 1)
             if tot_w > W - 190:
-                f_cap = load_font(38, True)
+                f_cap = load_font(37, True)
                 sp_w = d.textlength(" ", font=f_cap)
                 widths = [d.textlength(w, font=f_cap) for w in words]
                 tot_w = sum(widths) + sp_w * max(0, len(words) - 1)
             x = (W - tot_w) / 2
             for wi, (w, ww) in enumerate(zip(words, widths)):
                 if wi == local_wi:
-                    d.rounded_rectangle([x - 12, CAP_Y - 36, x + ww + 12, CAP_Y + 36], radius=15, fill=(250, 204, 21, 255))
+                    d.rounded_rectangle([x - 12, CAP_Y - 35, x + ww + 12, CAP_Y + 35], radius=15, fill=(250, 204, 21, 255))
                     d.text((x, CAP_Y), w, font=f_cap, fill=INK, anchor="lm")
                 else:
                     d.text((x, CAP_Y), w, font=f_cap, fill=WHITE, anchor="lm")
                 x += ww + sp_w
 
-    d.text((W // 2, WM_Y_VIDEO), handle, font=load_font(24, True), fill=(255, 255, 255, 130) if dark_mode else (15, 23, 42, 120), anchor="mm")
+    d.text((W // 2, WM_Y_VIDEO), handle, font=load_font(23, True), fill=(255, 255, 255, 135) if dark_mode else (15, 23, 42, 125), anchor="mm")
     return canvas.convert("RGB")
 
 
@@ -728,11 +785,11 @@ def render_cover_3d_card(day_num, headline, badge, keyword, series_label, produc
     d = ImageDraw.Draw(im)
     draw_background(d, dark_mode=True, accent_hex=ACCENT_AMBER, t_sec=0.0)
     beat = {"cardStyle": "hook_editorial", "cardBadge": badge or keyword, "bigStat": headline or product_title, "rightPill": f"DAY {day_num}/100  \u2022  {clean_goal_label(series_label)}"}
-    card_surf = build_card_surface(beat, 0, 6, keyword, {}, [], headline or product_title, product_title, True, ACCENT_AMBER)
-    im.alpha_composite(warp_card_3d(card_surf, yaw_deg=-4.0, pitch_deg=2.0, zoom_factor=1.0, y_offset=-30))
-    d.rounded_rectangle([118, 1385, W - 118, 1515], radius=38, fill=(250, 204, 21, 255))
-    d.text((W // 2, 1450), f'COMMENT "{keyword}"', font=load_font(54, True), fill=INK, anchor="mm")
-    d.text((W // 2, WM_Y_COVER), handle, font=load_font(25, True), fill=(255, 255, 255, 145), anchor="mm")
+    card_surf = build_card_surface(beat, 0, 6, keyword, {}, [], headline or product_title, product_title, True, ACCENT_AMBER, 1.0)
+    im.alpha_composite(warp_card_3d(card_surf, yaw_deg=-3.0, pitch_deg=1.5, zoom_factor=0.98, y_center=H * 0.41))
+    d.rounded_rectangle([118, 1415, W - 118, 1540], radius=38, fill=(250, 204, 21, 255))
+    d.text((W // 2, 1477), f'COMMENT "{keyword}"', font=load_font(52, True), fill=INK, anchor="mm")
+    d.text((W // 2, WM_Y_COVER), handle, font=load_font(24, True), fill=(255, 255, 255, 145), anchor="mm")
     os.makedirs("output", exist_ok=True)
     im.convert("RGB").save("output/cover.jpg", "JPEG", quality=93)
 
@@ -820,7 +877,7 @@ async def main():
         "system design interview", "machine coding", "offer negotiation",
     ]
     report = {
-        "renderer": "SkillVault 3D-Warped Editorial UI Cards (no WebGL/bloom)",
+        "renderer": "SkillVault 3D-Warped Editorial UI Cards v2 (polarity-locked, staggered)",
         "template_id": template_id,
         "voice_used": voice_used,
         "deliveries_used": [b["delivery"] for b in beats],
