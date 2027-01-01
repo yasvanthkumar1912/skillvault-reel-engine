@@ -1,19 +1,23 @@
 {
-  "renderer": "SkillVault 3D-Warped Editorial UI Cards (no WebGL/bloom)",
-  "template_id": "template_c_diff",
+  "renderer": "SkillVault 3D-Warped Editorial UI Cards v2 (polarity-locked, staggered)",
+  "template_id": "template_b_blueprint",
   "voice_used": "edge-tts:en-IN-PrabhatNeural(modulated)",
   "deliveries_used": [
     "tense",
     "curious",
+    "matter_of_fact",
+    "relieved",
     "direct"
   ],
   "styles_used": [
-    "diff_card",
-    "diff_card",
+    "chat_card",
+    "chat_card",
+    "compare_bars",
+    "chat_card",
     "cta_card"
   ],
-  "duration_sec": 21.64,
-  "frames": 519,
+  "duration_sec": 53.29,
+  "frames": 1278,
   "output_res": "1080x1920",
   "seo_metadata_only": [
     "CTC vs in-hand salary",
@@ -23,5 +27,5 @@
     "machine coding",
     "offer negotiation"
   ],
-  "render_elapsed_sec": 94.6
+  "render_elapsed_sec": 277.5
 }
