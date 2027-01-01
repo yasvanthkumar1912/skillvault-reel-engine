@@ -397,8 +397,93 @@ def apply_edge_fade(samples, fade_ms=22):
     return out
 
 
+async def synth_gemini_tts_full(full_text, out_mp3):
+    api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if not api_key:
+        return None
+    model = os.environ.get("GEMINI_TTS_MODEL", "gemini-2.5-flash-preview-tts").strip()
+    voice_name = os.environ.get("GEMINI_TTS_VOICE", "Puck").strip()
+    prompt_text = (
+        "Read this Indian tech career Reel script in a crisp, grounded, natural Indian English voice. "
+        "Start with sharp tension on the 90-day notice hook, stay authoritative on the steps, "
+        "and land the comment CTA clearly without sounding robotic:\n\n" + full_text
+    )
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": prompt_text}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice_name}}
+            },
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        inline = next(
+            (p["inlineData"] for p in body.get("candidates", [{}])[0].get("content", {}).get("parts", []) if "inlineData" in p),
+            None,
+        )
+        if not inline:
+            return None
+        raw_bin = "gemini_tts_full.bin"
+        with open(raw_bin, "wb") as rf:
+            rf.write(base64.b64decode(inline["data"]))
+        cmd = ["ffmpeg", "-y", "-i", raw_bin, "-ar", str(SR), "-ac", "1", out_mp3]
+        if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 and os.path.exists(out_mp3) and os.path.getsize(out_mp3) > 500:
+            return f"gemini-tts:{model}:{voice_name}"
+    except Exception as e:
+        print(f"[TTS] Gemini full-script fallback to edge-tts: {repr(e)}")
+    return None
+
+
 async def build_modulated_audio(beats, fallback_script, voice):
-    tts_mode = os.environ.get("TTS_MODE", "modulated").strip().lower()
+    tts_engine = os.environ.get("TTS_ENGINE", "auto").strip().lower()
+    tts_mode = os.environ.get("TTS_MODE", "continuous").strip().lower()
+
+    full_parts = []
+    for b in beats:
+        p = clean_tts(b.get("ttsText") or b.get("narration") or "")
+        if p and p[-1] not in ".?!\"\')":
+            p += "."
+        if p:
+            full_parts.append(p)
+    full_script = " ".join(full_parts).strip() or clean_tts(fallback_script)
+
+    if tts_engine in ("auto", "gemini") and full_script:
+        gem_wav = "voice_gemini_full.wav"
+        gem_label = await synth_gemini_tts_full(full_script, gem_wav)
+        if gem_label:
+            master_wav = "full_audio.wav"
+            af = "highpass=f=85,acompressor=threshold=-18dB:ratio=2.5:attack=12:release=140:makeup=1.5,loudnorm=I=-14:TP=-1.5:LRA=9"
+            subprocess.run(["ffmpeg", "-y", "-i", gem_wav, "-af", af, "-ar", str(SR), "-ac", "1", master_wav], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            samples = read_wav_samples(master_wav)
+            total_sec = len(samples) / float(SR)
+            n = len(beats)
+            timeline = []
+            cur = 0.0
+            for idx, beat in enumerate(beats):
+                seg_dur = total_sec / float(max(1, n))
+                s0, s1 = cur, (total_sec if idx == n - 1 else cur + seg_dur)
+                cap_t = build_caption_timings(beat.get("captionEn", ""), s0, max(0.4, s1 - s0))
+                timeline.append({
+                    "beat": beat,
+                    "beat_index": idx,
+                    "start_s": s0,
+                    "end_s": s1,
+                    "dur_s": max(0.4, s1 - s0),
+                    "chunks": chunk_punchy(cap_t, 3),
+                })
+                cur = s1
+            return master_wav, total_sec, timeline, gem_label
+
     segments_samples = []
     timeline = []
     cur_s = 0.0
@@ -866,7 +951,26 @@ async def main():
     handle = data.get("watermark") or "@skillvault.india"
     fallback_script = clean_tts(data.get("spoken_script") or data.get("voiceoverScript") or text_hook)
 
-    wav_path, total_sec, timeline, voice_used = await build_modulated_audio(beats, fallback_script, voice)
+    audio_url = str(data.get("audio_url") or data.get("audioUrl") or "").strip()
+    if audio_url:
+        raw_ref = "ref_audio_download"
+        subprocess.run(["curl", "-fsSL", audio_url, "-o", raw_ref], check=True)
+        master_wav = "full_audio.wav"
+        af = "highpass=f=85,acompressor=threshold=-18dB:ratio=2.5:attack=12:release=140:makeup=1.5,loudnorm=I=-14:TP=-1.5:LRA=9"
+        subprocess.run(["ffmpeg", "-y", "-i", raw_ref, "-af", af, "-ar", str(SR), "-ac", "1", master_wav], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        total_sec = len(read_wav_samples(master_wav)) / float(SR)
+        n = len(beats)
+        timeline = []
+        cur = 0.0
+        for idx, beat in enumerate(beats):
+            seg_dur = total_sec / float(max(1, n))
+            s0, s1 = cur, (total_sec if idx == n - 1 else cur + seg_dur)
+            cap_t = build_caption_timings(beat.get("captionEn", ""), s0, max(0.4, s1 - s0))
+            timeline.append({"beat": beat, "beat_index": idx, "start_s": s0, "end_s": s1, "dur_s": max(0.4, s1 - s0), "chunks": chunk_punchy(cap_t, 3)})
+            cur = s1
+        wav_path, voice_used = master_wav, f"override:{audio_url}"
+    else:
+        wav_path, total_sec, timeline, voice_used = await build_modulated_audio(beats, fallback_script, voice)
     total_frames = render_video_3d_cards(
         timeline, total_sec, wav_path, day_num, series_label, keyword,
         template_id, diff_card, steps, text_hook, product_title, cover_headline, cover_badge, handle,
