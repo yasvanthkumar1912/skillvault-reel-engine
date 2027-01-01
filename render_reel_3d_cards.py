@@ -779,6 +779,8 @@ async def main():
                 template_id, diff_card, steps, text_hook, len(timeline), product_title, handle,
             )
             proc.stdin.write(frame.tobytes())
+            if f_idx % 60 == 0 or f_idx == total_frames - 1:
+    print(f"[FRAME] {f_idx + 1}/{total_frames}", flush=True)
         proc.stdin.close()
         rc = proc.wait()
 
