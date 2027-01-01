@@ -1,7 +1,7 @@
 {
-  "renderer": "SkillVault 3D-Warped Editorial UI Cards v4 (pause-aligned, rotated styles, cut dip)",
+  "renderer": "SkillVault 3D-Warped Editorial UI Cards v3 (restored audio/timing, clean polarity)",
   "template_id": "template_b_blueprint",
-  "voice_used": "edge-tts:en-IN-PrabhatNeural",
+  "voice_used": "gemini-tts:gemini-2.5-flash-preview-tts:Puck",
   "deliveries_used": [
     "tense",
     "curious",
@@ -11,13 +11,13 @@
   ],
   "styles_used": [
     "chat_card",
-    "steps_card",
-    "compare_bars",
-    "steps_card",
+    "chat_card",
+    "chat_card",
+    "chat_card",
     "cta_card"
   ],
-  "duration_sec": 39.19,
-  "frames": 1097,
+  "duration_sec": 36.01,
+  "frames": 1008,
   "output_res": "1080x1920",
   "seo_metadata_only": [
     "CTC vs in-hand salary",
@@ -27,5 +27,5 @@
     "machine coding",
     "offer negotiation"
   ],
-  "render_elapsed_sec": 149.1
+  "render_elapsed_sec": 151.6
 }
