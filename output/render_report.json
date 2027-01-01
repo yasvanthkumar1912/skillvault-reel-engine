@@ -16,8 +16,8 @@
     "compare_bars",
     "cta_card"
   ],
-  "duration_sec": 36.02,
-  "frames": 864,
+  "duration_sec": 38.18,
+  "frames": 916,
   "output_res": "1080x1920",
   "seo_metadata_only": [
     "CTC vs in-hand salary",
@@ -27,5 +27,5 @@
     "machine coding",
     "offer negotiation"
   ],
-  "render_elapsed_sec": 192.8
+  "render_elapsed_sec": 245.7
 }
