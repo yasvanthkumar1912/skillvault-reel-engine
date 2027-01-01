@@ -18,7 +18,7 @@ permissions:
 jobs:
   render:
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 10
 
     steps:
       - name: Checkout repository
@@ -43,7 +43,10 @@ jobs:
         env:
           REEL_PAYLOAD: ${{ github.event.inputs.reel_payload }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          TTS_ENGINE: "edge"
+          GEMINI_TTS_MODEL: "gemini-2.5-flash-preview-tts"
+          GEMINI_TTS_VOICE: "Puck"
+          TTS_ENGINE: "auto"
+          TTS_MODE: "continuous"
           REEL_FPS: "24"
         run: |
           python render_reel_3d_cards.py
