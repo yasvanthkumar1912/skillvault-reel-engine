@@ -370,7 +370,7 @@ async def synth_gemini_tts_full(full_text, out_wav):
             if subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 and os.path.exists(out_wav) and os.path.getsize(out_wav) > 500:
                 return f"gemini-tts:{model}:{voice_name}"
         except Exception as e:
-            print(f"[TTS] Gemini model {model} fallback: {repr(e)}")
+            print(f"[TTS] Gemini model {model} fallback: {repr(e)}", flush=True)
     return None
 
 
@@ -391,7 +391,7 @@ async def synth_edge_continuous(full_text, voice, out_wav):
                 subprocess.run(["ffmpeg", "-y", "-i", mp3_path, "-ar", str(SR), "-ac", "1", out_wav], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 return f"edge-tts:{voice}"
         except Exception as e:
-            print(f"[TTS] edge-tts attempt {attempt + 1}: {repr(e)}")
+            print(f"[TTS] edge-tts attempt {attempt + 1}: {repr(e)}", flush=True)
             await asyncio.sleep(1.0)
     raise RuntimeError("Both Gemini TTS and edge-tts failed.")
 
@@ -723,7 +723,7 @@ async def main():
         try:
             data = json.loads(raw_env)
         except Exception as e:
-            print(f"[PAYLOAD] JSON parse fallback: {repr(e)}")
+            print(f"[PAYLOAD] JSON parse fallback: {repr(e)}", flush=True)
             data = {}
 
     product_title = clean_en(data.get("productTitle", "")) or "Notice Period Playbook"
@@ -778,8 +778,8 @@ async def main():
                 seg, local_t, t_sec, day_num, series_label, keyword, prog,
                 template_id, diff_card, steps, text_hook, len(timeline), product_title, handle,
             )
-             proc.stdin.write(frame.tobytes())
-             if f_idx % 60 == 0 or f_idx == total_frames - 1:
+            proc.stdin.write(frame.tobytes())
+            if f_idx % 60 == 0 or f_idx == total_frames - 1:
                 print(f"[FRAME] {f_idx + 1}/{total_frames}", flush=True)
         proc.stdin.close()
         rc = proc.wait()
@@ -802,7 +802,7 @@ async def main():
     }
     with open("output/render_report.json", "w", encoding="utf-8") as rf:
         json.dump(report, rf, indent=2)
-    print(f"[RENDER] Complete: {json.dumps(report)}")
+    print(f"[RENDER] Complete: {json.dumps(report)}", flush=True)
 
 
 if __name__ == "__main__":
