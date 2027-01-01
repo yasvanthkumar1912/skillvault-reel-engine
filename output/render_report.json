@@ -1,16 +1,31 @@
 {
-  "renderer": "SkillVault Clean Editorial UI Cards (no WebGL/bloom)",
-  "template_id": "template_a_parable",
-  "voice_used": "edge-tts:en-IN-PrabhatNeural",
-  "duration_sec": 32.03,
-  "frames": 768,
-  "output_res": "1080x1920",
+  "renderer": "SkillVault 3D-Warped Editorial UI Cards (no WebGL/bloom)",
+  "template_id": "template_c_diff",
+  "voice_used": "edge-tts:en-IN-PrabhatNeural(modulated)",
+  "deliveries_used": [
+    "tense",
+    "curious",
+    "matter_of_fact",
+    "relieved",
+    "direct"
+  ],
   "styles_used": [
-    "chat_card",
-    "compare_bars",
-    "chat_card",
-    "chat_card",
+    "diff_card",
+    "diff_card",
+    "diff_card",
+    "diff_card",
     "cta_card"
   ],
-  "render_elapsed_sec": 55.5
+  "duration_sec": 25.81,
+  "frames": 619,
+  "output_res": "1080x1920",
+  "seo_metadata_only": [
+    "CTC vs in-hand salary",
+    "90-day notice period India",
+    "ATS resume",
+    "system design interview",
+    "machine coding",
+    "offer negotiation"
+  ],
+  "render_elapsed_sec": 120.0
 }
