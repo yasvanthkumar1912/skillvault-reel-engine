@@ -31,6 +31,7 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: "pip"
 
       - name: Install FFmpeg & Python dependencies
         run: |
@@ -46,7 +47,6 @@ jobs:
           GEMINI_TTS_MODEL: "gemini-2.5-flash-preview-tts"
           GEMINI_TTS_VOICE: "Puck"
           TTS_ENGINE: "auto"
-          TTS_MODE: "continuous"
           REEL_FPS: "24"
         run: |
           python render_reel_3d_cards.py
