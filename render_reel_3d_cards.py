@@ -35,15 +35,6 @@ ACCENT_AMBER = "#D97706"
 ACCENT_RED = "#DC2626"
 ACCENT_GREEN = "#16A34A"
 
-STYLE_ROTATION = [
-    "hook_editorial",
-    "chat_card",
-    "compare_bars",
-    "diff_card",
-    "steps_card",
-    "insight_card",
-]
-
 FONT_BOLD_CANDIDATES = [
     "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
     "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
@@ -215,39 +206,30 @@ def infer_delivery(beat, idx, total_beats):
     return "curious"
 
 
-def pick_card_style(beat, idx, total_beats, template_id, diff_card, steps, prev_style=None):
+def pick_card_style(beat, idx, total_beats, template_id, diff_card, steps):
     ctype = str(beat.get("cardType") or beat.get("visual_tag") or "").lower().strip()
     role = str(beat.get("role") or "").upper().strip()
     nar = str(beat.get("narration") or "").lower()
-
     if idx == total_beats - 1 or ctype == "cta_gift" or role == "CTA":
         return "cta_card"
-
-    candidate = None
     if template_id == "template_c_diff" and isinstance(diff_card, dict) and (diff_card.get("before_text") or diff_card.get("after_text")):
-        candidate = "diff_card"
-    elif ctype in ("chat_fail", "chat", "dm_card") or any(w in nar for w in ("hr ", "recruiter", "reply", "message", "email", "ghost", "notice period")):
-        candidate = "chat_card"
-    elif ctype in ("diagram_meter", "vs_split", "counter") or any(w in nar for w in ("vs ", "versus", "200", "10 ", "lpa", "ctc", "in-hand", "compare")):
-        candidate = "compare_bars"
-    elif template_id == "template_b_blueprint" or ctype == "checklist" or (steps and idx >= 1):
-        candidate = "steps_card"
-    elif idx == 0 or role == "HOOK":
-        candidate = "hook_editorial"
-    else:
-        candidate = "insight_card"
-
-    if prev_style and candidate == prev_style:
-        pool = [s for s in STYLE_ROTATION if s != prev_style]
-        candidate = pool[idx % len(pool)]
-    return candidate
+        return "diff_card"
+    if ctype in ("chat_fail", "chat", "dm_card") or any(w in nar for w in ("hr ", "recruiter", "reply", "message", "email", "ghost", "notice period")):
+        return "chat_card"
+    if ctype in ("diagram_meter", "vs_split", "counter") or any(w in nar for w in ("vs ", "versus", "200", "10 ", "lpa", "ctc", "in-hand", "compare")):
+        return "compare_bars"
+    if template_id == "template_b_blueprint" or ctype == "checklist" or (steps and idx >= 1):
+        return "steps_card"
+    if idx == 0 or role == "HOOK":
+        return "hook_editorial"
+    return "insight_card"
 
 
 def card_theme_polarity(style, is_cta):
     return bool(is_cta or style in ("hook_editorial", "compare_bars", "cta_card"))
 
 
-def normalize_beat(raw_b, idx, total_beats, diff_card, template_id, steps, prev_style=None):
+def normalize_beat(raw_b, idx, total_beats, diff_card, template_id, steps):
     b = dict(raw_b) if isinstance(raw_b, dict) else {"narration": str(raw_b)}
     role = str(b.get("role") or b.get("cardBadge") or ("HOOK" if idx == 0 else ("CTA" if idx == total_beats - 1 else f"BEAT {idx + 1}"))).upper().strip()
     spoken = ""
@@ -266,7 +248,7 @@ def normalize_beat(raw_b, idx, total_beats, diff_card, template_id, steps, prev_
     b["leftPill"] = strip_noise(b.get("leftPill") or b.get("left_text") or b.get("before_text") or (lines[0] if lines else (clauses[0] if clauses else "")))
     b["rightPill"] = strip_noise(b.get("rightPill") or b.get("right_text") or b.get("after_text") or (lines[1] if len(lines) >= 2 else (clauses[1] if len(clauses) >= 2 else "")))
     b["cardBadge"] = strip_noise(b.get("cardBadge") or role)[:22]
-    b["cardStyle"] = pick_card_style(b, idx, total_beats, template_id, diff_card, steps, prev_style=prev_style)
+    b["cardStyle"] = pick_card_style(b, idx, total_beats, template_id, diff_card, steps)
     b["delivery"] = infer_delivery(b, idx, total_beats)
     return b
 
@@ -337,69 +319,6 @@ def chunk_punchy(w_timings, max_words=3):
         else:
             chunks.append(cur)
     return chunks
-
-
-def detect_speech_spans(wav_path, total_sec):
-    try:
-        res = subprocess.run(
-            ["ffmpeg", "-i", wav_path, "-af", "silencedetect=noise=-34dB:d=0.22", "-f", "null", "-"],
-            capture_output=True, text=True, check=False,
-        )
-        silences = []
-        cur_start = None
-        for line in res.stderr.splitlines():
-            m_s = re.search(r"silence_start:\s*([0-9.]+)", line)
-            m_e = re.search(r"silence_end:\s*([0-9.]+)", line)
-            if m_s:
-                cur_start = float(m_s.group(1))
-            elif m_e and cur_start is not None:
-                silences.append((cur_start, float(m_e.group(1))))
-                cur_start = None
-        spans = []
-        pos = 0.0
-        for s0, s1 in silences:
-            if s0 - pos >= 0.35:
-                spans.append((pos, s0))
-            pos = max(pos, s1)
-        if total_sec - pos >= 0.35:
-            spans.append((pos, total_sec))
-        return spans
-    except Exception:
-        return []
-
-
-def build_pause_aligned_timeline(beats, wav_path, total_sec):
-    n = len(beats)
-    spans = detect_speech_spans(wav_path, total_sec)
-    if len(spans) >= n:
-        # Merge extra short spans into nearest beat so count matches n
-        merged = list(spans[:n - 1]) + [(spans[n - 1][0], total_sec)]
-        boundaries = [(0.0, merged[0][1])]
-        for i in range(1, n - 1):
-            boundaries.append((merged[i - 1][1], merged[i][1]))
-        if n > 1:
-            boundaries.append((merged[n - 2][1], total_sec))
-    else:
-        word_counts = [max(1, len(strip_noise(b.get("captionEn") or b.get("narration") or "").split())) for b in beats]
-        tot_w = float(sum(word_counts))
-        boundaries, cur = [], 0.0
-        for i, wc in enumerate(word_counts):
-            nxt = total_sec if i == n - 1 else cur + total_sec * (wc / tot_w)
-            boundaries.append((cur, max(cur + 0.5, nxt)))
-            cur = boundaries[-1][1]
-
-    timeline = []
-    for idx, (beat, (s0, s1)) in enumerate(zip(beats, boundaries)):
-        cap_t = build_caption_timings(beat.get("captionEn", ""), s0, max(0.4, s1 - s0))
-        timeline.append({
-            "beat": beat,
-            "beat_index": idx,
-            "start_s": s0,
-            "end_s": s1,
-            "dur_s": max(0.4, s1 - s0),
-            "chunks": chunk_punchy(cap_t, 3),
-        })
-    return timeline
 
 
 async def synth_gemini_tts_full(full_text, out_wav):
@@ -485,7 +404,6 @@ async def build_master_audio(beats, fallback_script, voice, audio_url=""):
         subprocess.run(["curl", "-fsSL", audio_url, "-o", raw_ref], check=True)
         subprocess.run(["ffmpeg", "-y", "-i", raw_ref, "-af", af, "-ar", str(SR), "-ac", "1", master_wav], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         voice_used = f"override:{audio_url}"
-        raw_voice_wav = master_wav
     else:
         full_parts = []
         for b in beats:
@@ -496,14 +414,14 @@ async def build_master_audio(beats, fallback_script, voice, audio_url=""):
                 full_parts.append(p)
         full_script = " ".join(full_parts).strip() or clean_tts(fallback_script) or "90 days notice is killing your offers before HR even opens your PDF. Comment COUNTER for the playbook."
         engine = os.environ.get("TTS_ENGINE", "auto").strip().lower()
-        raw_voice_wav = "voice_raw.wav"
+        raw_wav = "voice_raw.wav"
         voice_used = None
         if engine in ("auto", "gemini"):
-            voice_used = await synth_gemini_tts_full(full_script, raw_voice_wav)
+            voice_used = await synth_gemini_tts_full(full_script, raw_wav)
         if not voice_used:
-            voice_used = await synth_edge_continuous(full_script, voice, raw_voice_wav)
+            voice_used = await synth_edge_continuous(full_script, voice, raw_wav)
 
-        voice_samples = read_wav_samples(raw_voice_wav)
+        voice_samples = read_wav_samples(raw_wav)
         bed = build_soft_bed()
         mixed = [0.0] * len(voice_samples)
         duck = 0.0
@@ -511,7 +429,7 @@ async def build_master_audio(beats, fallback_script, voice, audio_url=""):
             seg = voice_samples[i:i + 240]
             rms = math.sqrt(sum(s * s for s in seg) / max(1, len(seg))) / 32767.0
             duck = duck * 0.86 + rms * 0.14
-            gain = 0.10 if duck < 0.02 else 0.055
+            gain = 0.10 if duck < 0.02 else 0.06
             for k in range(i, min(len(voice_samples), i + 240)):
                 mixed[k] = voice_samples[k] + bed[k % len(bed)] * gain * 32767.0
         mix_wav = "mix_raw.wav"
@@ -519,7 +437,14 @@ async def build_master_audio(beats, fallback_script, voice, audio_url=""):
         subprocess.run(["ffmpeg", "-y", "-i", mix_wav, "-af", af, "-ar", str(SR), "-ac", "1", master_wav], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     total_sec = max(4.0, len(read_wav_samples(master_wav)) / float(SR))
-    timeline = build_pause_aligned_timeline(beats, raw_voice_wav, total_sec)
+    n = len(beats)
+    timeline, cur = [], 0.0
+    for idx, beat in enumerate(beats):
+        seg_dur = total_sec / float(max(1, n))
+        s0, s1 = cur, (total_sec if idx == n - 1 else cur + seg_dur)
+        cap_t = build_caption_timings(beat.get("captionEn", ""), s0, max(0.4, s1 - s0))
+        timeline.append({"beat": beat, "beat_index": idx, "start_s": s0, "end_s": s1, "dur_s": max(0.4, s1 - s0), "chunks": chunk_punchy(cap_t, 3)})
+        cur = s1
     return master_wav, total_sec, timeline, voice_used
 
 
@@ -565,27 +490,22 @@ def warp_card_3d(card_rgba, yaw_deg, pitch_deg, zoom_factor, y_center=H * 0.41):
     warped = card_rgba.transform((W, H), Image.Transform.PERSPECTIVE, coeffs, resample=Image.Resampling.BILINEAR)
     alpha = warped.split()[3]
     shadow = Image.new("RGBA", (W, H), (2, 6, 15, 0))
-    shadow.putalpha(alpha.filter(ImageFilter.GaussianBlur(16)).point(lambda p: int(p * 0.42)))
+    shadow.putalpha(alpha.filter(ImageFilter.GaussianBlur(18)).point(lambda p: int(p * 0.42)))
     out = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     out.alpha_composite(shadow, (0, 16))
     out.alpha_composite(warped)
     return out
 
 
-def draw_background(d, dark_mode=True, accent_hex=ACCENT_BLUE, t_sec=0.0, bi=0):
+def draw_background(d, dark_mode=True, accent_hex=ACCENT_BLUE, t_sec=0.0):
     br, bg, bb, _ = parse_hex(BG_DARK if dark_mode else BG_CREAM, 255)
     ar, ag, ab, _ = parse_hex(accent_hex, 255)
     d.rectangle([0, 0, W, H], fill=(br, bg, bb, 255))
-
-    # Parallax layer 1 (slow) + layer 2 (faster corner accent)
-    px1 = int(math.sin(t_sec * 0.45 + bi) * 26)
-    py1 = int(math.cos(t_sec * 0.35 + bi) * 22)
-    shape_c = (ar, ag, ab, 20 if dark_mode else 15)
-    d.ellipse([720 + px1, 220 + py1, 1120 + px1, 620 + py1], fill=shape_c)
-    d.ellipse([-210 - px1, 1160 - py1, 190 - px1, 1560 - py1], fill=shape_c)
-
-    px2 = int(math.cos(t_sec * 0.9 + bi) * 44)
-    d.rounded_rectangle([84 + px2, 1345, 310 + px2, 1357], radius=6, fill=(ar, ag, ab, 75))
+    px = int(math.sin(t_sec * 0.45) * 26)
+    py = int(math.cos(t_sec * 0.35) * 22)
+    shape_c = (ar, ag, ab, 18 if dark_mode else 14)
+    d.ellipse([720 + px, 220 + py, 1120 + px, 620 + py], fill=shape_c)
+    d.ellipse([-210 - px, 1160 - py, 190 - px, 1560 - py], fill=shape_c)
     d.rectangle([0, 0, W, 10], fill=(ar, ag, ab, 255))
 
 
@@ -631,8 +551,8 @@ def build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_ho
         d.text((cw // 2, 60), badge, font=load_font(24, True), fill=WHITE, anchor="mm")
         b_txt = strip_noise(diff_card.get("before_text", "")) or beat.get("leftPill", "")
         a_txt = strip_noise(diff_card.get("after_text", "")) or beat.get("rightPill", "")
-        strike_p = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.20) / 0.40)))
-        after_p = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.45) / 0.40)))
+        strike_p = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.25) / 0.45))) if bi == 0 else 1.0
+        after_p = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.55) / 0.45))) if bi == 0 else 1.0
         d.rounded_rectangle([44, 120, cw - 44, 378], radius=26, fill=(254, 242, 242, 255), outline=parse_hex(ACCENT_RED, 220), width=3)
         d.text((78, 158), "BEFORE", font=load_font(21, True), fill=ACCENT_RED, anchor="lm")
         fb, bl = fit_wrapped(d, b_txt, cw - 150, (40, 34, 30), max_lines=3, bold=True)
@@ -659,7 +579,7 @@ def build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_ho
         f1, l1 = fit_wrapped(d, m1, cw - 240, (32, 28), max_lines=3, bold=False)
         for i, ln in enumerate(l1):
             d.text((86, 174 + i * 42), ln, font=f1, fill=INK, anchor="lm")
-        p2 = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.30) / 0.35)))
+        p2 = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.35) / 0.35)))
         s2 = int((1.0 - p2) * 28)
         d.rounded_rectangle([130, 326 + s2, cw - 54, 542 + s2], radius=26, fill=(254, 226, 226, 255))
         d.text((164, 368 + s2), "STATUS", font=load_font(20, True), fill=ACCENT_RED, anchor="lm")
@@ -669,7 +589,7 @@ def build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_ho
             d.text((164, 424 + s2 + i * 46), ln, font=f2, fill=INK, anchor="lm")
         note = strip_noise(beat.get("bigStat", ""))
         if note:
-            p3 = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.65) / 0.35)))
+            p3 = ease_out_cubic(max(0.0, min(1.0, (local_t - 0.70) / 0.35)))
             s3 = int((1.0 - p3) * 22)
             d.rounded_rectangle([54, 594 + s3, cw - 54, 738 + s3], radius=24, fill=(15, 23, 42, 255))
             fn, nl = fit_wrapped(d, note, cw - 150, (32, 28), max_lines=2, bold=True)
@@ -681,8 +601,8 @@ def build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_ho
         ft, tl = fit_wrapped(d, title, cw - 108, (46, 40), max_lines=2, bold=True)
         for i, ln in enumerate(tl):
             d.text((54, 110 + i * 54), ln, font=ft, fill=fg, anchor="lm")
-        pa = ease_out_cubic(local_t / 0.50)
-        pb = ease_out_cubic(max(0.0, (local_t - 0.16) / 0.50))
+        pa = ease_out_cubic(local_t / 0.55)
+        pb = ease_out_cubic(max(0.0, (local_t - 0.18) / 0.55))
         d.rounded_rectangle([54, 255, cw - 54, 442], radius=24, fill=(255, 255, 255, 14))
         d.text((88, 300), strip_noise(beat.get("leftPill", "")) or "Generic mass applies", font=load_font(27, True), fill=MUTED_DARK, anchor="lm")
         d.rounded_rectangle([88, 352, cw - 88, 394], radius=20, fill=(255, 255, 255, 24))
@@ -735,25 +655,21 @@ def render_story_frame(seg, local_t, t_sec, day_num, series_label, keyword, prog
     accent_hex = ACCENT_AMBER if is_cta else (ACCENT_RED if style == "chat_card" else (ACCENT_TEAL if style == "compare_bars" else ACCENT_BLUE))
     dur = max(0.6, float(seg["dur_s"]))
     u = max(0.0, min(1.0, local_t / dur))
-    entry = ease_out_cubic(min(1.0, local_t / 0.32))
-    exit_pull = ease_out_cubic(max(0.0, (u - 0.85) / 0.15))
+    entry = ease_out_cubic(min(1.0, local_t / 0.42))
+    exit_pull = ease_out_cubic(max(0.0, (u - 0.82) / 0.18))
     if is_cta:
         zoom, yaw, pitch = 0.98 + 0.04 * entry - 0.01 * exit_pull, (1.0 - entry) * -3.0, (1.0 - entry) * 1.5
     elif style == "hook_editorial":
-        zoom, yaw, pitch = 0.91 + 0.12 * entry - 0.04 * exit_pull, (1.0 - entry) * 8.0, (1.0 - entry) * 3.5
+        zoom, yaw, pitch = 0.92 + 0.11 * entry - 0.04 * exit_pull, (1.0 - entry) * 7.5, (1.0 - entry) * 3.5
     else:
-        zoom, yaw, pitch = 0.94 + 0.08 * entry - 0.03 * exit_pull, (1.0 - entry) * (7.5 if bi % 2 == 0 else -7.5), (1.0 - entry) * 3.0
+        zoom, yaw, pitch = 0.95 + 0.07 * entry - 0.03 * exit_pull, (1.0 - entry) * (6.5 if bi % 2 == 0 else -6.5), (1.0 - entry) * 3.0
 
     canvas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(canvas)
-    draw_background(d, dark_mode=dark_mode, accent_hex=accent_hex, t_sec=t_sec, bi=bi)
+    draw_background(d, dark_mode=dark_mode, accent_hex=accent_hex, t_sec=t_sec)
     draw_top_hud(d, day_num, series_label, progress_pct, dark_mode=dark_mode, accent_hex=accent_hex)
     card_surf = build_card_surface(beat, bi, total_beats, keyword, diff_card, steps, text_hook, product_title, dark_mode, accent_hex, local_t)
     canvas.alpha_composite(warp_card_3d(card_surf, yaw_deg=yaw, pitch_deg=pitch, zoom_factor=zoom, y_center=H * 0.41))
-
-    # Hard 2-frame beat cut dip (zero rain/bloom)
-    if bi > 0 and local_t < (2.0 / float(FPS)):
-        d.rectangle([0, 0, W, H], fill=(10, 16, 29, 130))
 
     chunks = seg.get("chunks") or []
     if chunks:
@@ -787,7 +703,7 @@ def render_story_frame(seg, local_t, t_sec, day_num, series_label, keyword, prog
 def render_cover_3d_card(day_num, headline, badge, keyword, series_label, product_title, handle="@skillvault.india"):
     im = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     d = ImageDraw.Draw(im)
-    draw_background(d, dark_mode=True, accent_hex=ACCENT_AMBER, t_sec=0.0, bi=0)
+    draw_background(d, dark_mode=True, accent_hex=ACCENT_AMBER, t_sec=0.0)
     beat = {"cardStyle": "hook_editorial", "cardBadge": badge or keyword, "bigStat": headline or product_title, "rightPill": f"DAY {day_num}/100  \u2022  {clean_goal_label(series_label)}"}
     card_surf = build_card_surface(beat, 0, 6, keyword, {}, [], headline or product_title, product_title, True, ACCENT_AMBER, 1.0)
     im.alpha_composite(warp_card_3d(card_surf, yaw_deg=-3.0, pitch_deg=1.5, zoom_factor=0.98, y_center=H * 0.41))
@@ -823,13 +739,7 @@ async def main():
     if template_id not in ("template_a_parable", "template_c_diff", "template_b_blueprint"):
         template_id = "template_a_parable"
 
-    beats = []
-    prev_style = None
-    for i, b in enumerate(raw_beats):
-        nb = normalize_beat(b, i, len(raw_beats), diff_card, template_id, steps, prev_style=prev_style)
-        prev_style = nb["cardStyle"]
-        beats.append(nb)
-
+    beats = [normalize_beat(b, i, len(raw_beats), diff_card, template_id, steps) for i, b in enumerate(raw_beats)]
     day_num = int(data.get("challengeDay") or data.get("dayNumber") or compute_default_day())
     voice = data.get("voiceId") or "en-IN-PrabhatNeural"
     series_label = clean_goal_label(data.get("series_bar") or data.get("challengeGoal") or "100 DEV PLAYBOOKS")
@@ -879,7 +789,7 @@ async def main():
             raise RuntimeError(f"FFmpeg failed ({rc}):\n{lf.read()[-1200:]}")
 
     report = {
-        "renderer": "SkillVault 3D-Warped Editorial UI Cards v4 (pause-aligned, rotated styles, cut dip)",
+        "renderer": "SkillVault 3D-Warped Editorial UI Cards v3 (restored audio/timing, clean polarity)",
         "template_id": template_id,
         "voice_used": voice_used,
         "deliveries_used": [b["delivery"] for b in beats],
