@@ -39,14 +39,14 @@ jobs:
           pip install --quiet --upgrade pip
           pip install --quiet edge-tts pillow
 
-      - name: Render Clean Editorial Reel & Cover
+      - name: Render 3D-Warped Reel & Cover
         env:
           REEL_PAYLOAD: ${{ github.event.inputs.reel_payload }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           TTS_ENGINE: "edge"
           REEL_FPS: "24"
         run: |
-          python render_reel_clean.py
+          python render_reel_3d_cards.py
 
       - name: Print Render Report
         if: always()
@@ -61,7 +61,7 @@ jobs:
           if git diff --cached --quiet; then
             echo "No changes to commit."
           else
-            git commit -m "chore: render clean UI reel [skip ci]"
+            git commit -m "chore: render 3D card reel [skip ci]"
             git fetch origin main
             git pull --rebase --autostash -X ours origin main || true
             git push origin HEAD:main
