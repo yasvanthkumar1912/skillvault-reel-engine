@@ -6,16 +6,18 @@
     "tense",
     "curious",
     "matter_of_fact",
-    "relieved"
+    "relieved",
+    "direct"
   ],
   "styles_used": [
     "chat_card",
+    "steps_card",
     "compare_bars",
-    "diff_card",
+    "chat_card",
     "cta_card"
   ],
-  "duration_sec": 42.33,
-  "frames": 1185,
+  "duration_sec": 30.49,
+  "frames": 853,
   "output_res": "1080x1920",
   "seo_metadata_only": [
     "CTC vs in-hand salary",
@@ -25,5 +27,5 @@
     "machine coding",
     "offer negotiation"
   ],
-  "render_elapsed_sec": 222.6
+  "render_elapsed_sec": 155.0
 }
