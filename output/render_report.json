@@ -11,11 +11,11 @@
   "styles_used": [
     "chat_card",
     "compare_bars",
-    "chat_card",
+    "diff_card",
     "cta_card"
   ],
-  "duration_sec": 45.37,
-  "frames": 1270,
+  "duration_sec": 42.33,
+  "frames": 1185,
   "output_res": "1080x1920",
   "seo_metadata_only": [
     "CTC vs in-hand salary",
@@ -25,5 +25,5 @@
     "machine coding",
     "offer negotiation"
   ],
-  "render_elapsed_sec": 199.3
+  "render_elapsed_sec": 222.6
 }
